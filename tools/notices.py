@@ -15,10 +15,10 @@ for p in sorted(data["packages"], key=lambda p: p["name"]):
     for f in sorted(pathlib.Path(p["manifest_path"]).parent.iterdir()):
         if f.is_file() and f.name.lower().startswith(("license", "licence", "copying", "notice", "unlicense", "copyright")):
             texts.setdefault(f.read_text(encoding="utf8", errors="replace").strip(), []).append(name)
-engine = """The video engine, libmpv-2.dll, is a separate program library: mpv 0.36.0-403-g652a1dd907,
+engine = """The video engine, libmpv-2.dll, is a separate program library: mpv, build of 28 December 2026 (ec8b33a694),
 built without GPL parts, with FFmpeg. It is used under the GNU Lesser General Public License,
 version 3 or later. You may replace libmpv-2.dll with your own build.
-Source: https://github.com/mpv-player/mpv/commit/652a1dd907 and https://ffmpeg.org
+Source: https://github.com/mpv-player/mpv/commit/ec8b33a694 and https://ffmpeg.org
 Licence: https://www.gnu.org/licenses/lgpl-3.0.html (it adds to https://www.gnu.org/licenses/gpl-3.0.html;
 both texts are at the end of this file).
 

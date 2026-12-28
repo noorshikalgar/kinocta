@@ -153,8 +153,9 @@ impl Mpv {
             ("wid", this.pane.id().to_string().as_str()),
             ("vo", "gpu-next,gpu"),
             ("hwdec", "auto-safe"),
-            // Let Windows show HDR films as HDR where the screen can.
-            ("target-colorspace-hint", "yes"),
+            // HDR goes out as HDR only when Windows shows HDR. Always sending
+            // it makes the colours pale on a normal desktop.
+            ("target-colorspace-hint", "auto"),
             ("idle", "yes"),
             ("keep-open", "no"),
             ("config", "no"),
@@ -291,7 +292,9 @@ impl Mpv {
             })
         };
         let join = |l: Vec<Option<String>>| l.into_iter().flatten().collect::<Vec<_>>().join(", ");
+        let dolby = g("video-params/colormatrix").is_some_and(|m| m == "dolbyvision");
         let light = g("video-params/gamma").map(|g| match g.as_str() {
+            _ if dolby => "Dolby Vision".to_owned(),
             "pq" => "HDR10".to_owned(),
             "hlg" => "HDR (HLG)".into(),
             _ => "SDR".into(),

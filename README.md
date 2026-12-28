@@ -18,7 +18,7 @@
 
 ![The Home page](site/img/home.webp)
 
-Kinocta plays the films and shows on your own [Jellyfin](https://jellyfin.org) server in a native Windows app.
+Kinocta plays films and shows from your own [Jellyfin](https://jellyfin.org) server in a native Windows app.
 
 ## Why Rust
 
@@ -29,6 +29,7 @@ Kinocta plays the films and shows on your own [Jellyfin](https://jellyfin.org) s
 ## Features
 
 - **Original quality.** The mpv engine plays your files as they are, with video decoding on the graphics card.
+- **HDR.** HDR10, HLG and Dolby Vision films. They are shown in HDR when it is on in Windows, and in normal colours when it is not.
 - **Lower quality when you need it.** 1080p, 720p or 480p for a slow connection, made by your server while you watch.
 - **Pictures on the seek bar**, if your server has made them.
 - **Media keys.** Play, pause, next and previous on your keyboard, also when Kinocta is in the background.
@@ -80,13 +81,12 @@ On the other pages: `Ctrl+K` search, `Alt+←` back, `F5` refresh.
 
 ## Not there yet
 
-- HDR on an HDR screen is not tested. On other screens HDR films are shown in normal colours.
 - No music, photos or live TV.
 - Windows only.
 
 ## Build it yourself
 
-You need [Rust](https://rustup.rs) (the right version is picked for you), the Visual Studio C++ build tools, and `libmpv-2.dll` for 64-bit Windows (see [mpv.io](https://mpv.io/installation/)) in the `vendor` folder.
+You need [Rust](https://rustup.rs) (the right version is picked for you), the Visual Studio C++ build tools, and a recent `libmpv-2.dll` for 64-bit Windows (see [mpv.io](https://mpv.io/installation/)) in the `vendor` folder.
 
 ```powershell
 cargo run --release
