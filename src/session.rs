@@ -1,0 +1,274 @@
+//! Remembers which server and user this computer is signed in to. The token
+//! goes to the system's password store, everything else to a small file.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::api::{Client, Server, User};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Session {
+    pub server: Server,
+    pub user: User,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct File {
+    /// How servers tell this computer from others. Made once.
+    #[serde(default)]
+    device_id: String,
+    session: Option<Session>,
+    /// Where to sign in again after signing out.
+    #[serde(default)]
+    last: Option<Server>,
+}
+
+#[derive(Clone)]
+pub struct Store {
+    dir: PathBuf,
+    service: String,
+}
+
+impl Store {
+    /// `KINOCTA_DIR` moves everything elsewhere, to try things safely.
+    pub fn open() -> Self {
+        match std::env::var_os("KINOCTA_DIR") {
+            Some(dir) => Self::at(dir.into()),
+            None => {
+                let store = Self::named("kinocta");
+                store.take_over(&Self::named("jf-client"));
+                store
+            }
+        }
+    }
+
+    fn named(name: &str) -> Self {
+        Self {
+            dir: directories::ProjectDirs::from("", "", name)
+                .map(|d| d.config_dir().to_owned())
+                .unwrap_or_else(|| format!("{name}-data").into()),
+            service: name.into(),
+        }
+    }
+
+    /// The app had another name before: bring the sign-in along, once. The
+    /// old one goes away only when the new one is safely kept.
+    fn take_over(&self, old: &Self) {
+        if self.path().exists() || !old.path().exists() {
+            return;
+        }
+        let f = old.read();
+        if let Some(s) = &f.session {
+            let Some(token) = old.token(s).ok().and_then(|e| e.get_password().ok()) else {
+                return;
+            };
+            // Same device id, or the server sees a second computer.
+            let kept = self.write(&f).is_ok() && self.save(s, &token);
+            if !kept {
+                let _ = std::fs::remove_file(self.path());
+                return;
+            }
+        } else if self.write(&f).is_err() {
+            return;
+        }
+        old.erase();
+    }
+
+    /// Leaves nothing of the sign-in on this computer.
+    pub fn erase(&self) {
+        self.forget();
+        if std::fs::remove_file(self.path()).is_ok() {
+            // Both only when empty: the folder, and the app's folder above it.
+            let _ = std::fs::remove_dir(&self.dir);
+            if let Some(up) = self.dir.parent().filter(|_| self.dir.ends_with("config")) {
+                let _ = std::fs::remove_dir(up);
+            }
+        }
+    }
+
+    pub fn at(dir: PathBuf) -> Self {
+        let service = format!("kinocta {}", dir.display());
+        Self { dir, service }
+    }
+
+    fn path(&self) -> PathBuf {
+        self.dir.join("session.json")
+    }
+
+    fn read(&self) -> File {
+        std::fs::read(self.path())
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    fn write(&self, f: &File) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.dir)?;
+        // Write beside it, then swap: a crash never leaves half a file.
+        let part = self.path().with_extension("part");
+        std::fs::write(&part, serde_json::to_vec_pretty(f)?)?;
+        std::fs::rename(part, self.path())
+    }
+
+    pub fn device_id(&self) -> String {
+        let mut f = self.read();
+        if f.device_id.is_empty() {
+            f.device_id = uuid::Uuid::new_v4().to_string();
+            let _ = self.write(&f);
+        }
+        f.device_id
+    }
+
+    fn token(&self, s: &Session) -> passwords::Result<passwords::Entry> {
+        passwords::Entry::new(&self.service, &format!("{}@{}", s.user.id, s.server.id))
+    }
+
+    /// The saved session and its client, if both halves are there.
+    pub fn load(&self) -> Option<(Session, Client)> {
+        let session = self.read().session?;
+        let token = self.token(&session).ok()?.get_password().ok()?;
+        let client = Client::new(&session.server.url, &self.device_id(), Some(token));
+        Some((session, client))
+    }
+
+    /// False when this computer could not keep it: the person is signed in,
+    /// but only until the app closes.
+    pub fn save(&self, session: &Session, token: &str) -> bool {
+        let mut f = self.read();
+        f.session = Some(session.clone());
+        self.token(session)
+            .and_then(|e| e.set_password(token).and_then(|_| e.get_password()))
+            // A full password store says yes and keeps nothing: look again.
+            .is_ok_and(|kept| kept == token)
+            && self.write(&f).is_ok()
+    }
+
+    /// The server of the last sign-in, when nobody is signed in now.
+    pub fn last_server(&self) -> Option<Server> {
+        let f = self.read();
+        f.last.filter(|_| f.session.is_none())
+    }
+
+    pub fn forget(&self) {
+        let mut f = self.read();
+        if let Some(s) = f.session.take() {
+            f.last = Some(s.server.clone());
+            if let Ok(e) = self.token(&s) {
+                let _ = e.delete_credential();
+            }
+            let _ = self.write(&f);
+        }
+    }
+}
+
+#[cfg(not(test))]
+use keyring as passwords;
+
+/// Tests never touch the real password store: it is small, and everything
+/// left there stays on the developer's computer.
+#[cfg(test)]
+mod passwords {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    pub type Result<T> = std::result::Result<T, ()>;
+    static ALL: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+    pub struct Entry(String);
+
+    impl Entry {
+        pub fn new(service: &str, user: &str) -> Result<Self> {
+            Ok(Self(format!("{service} {user}")))
+        }
+
+        fn with<T>(&self, f: impl FnOnce(&mut HashMap<String, String>) -> T) -> T {
+            f(ALL.lock().unwrap().get_or_insert_default())
+        }
+
+        pub fn set_password(&self, p: &str) -> Result<()> {
+            self.with(|m| m.insert(self.0.clone(), p.into()));
+            Ok(())
+        }
+
+        pub fn get_password(&self) -> Result<String> {
+            self.with(|m| m.get(&self.0).cloned()).ok_or(())
+        }
+
+        pub fn delete_credential(&self) -> Result<()> {
+            self.with(|m| m.remove(&self.0)).map(|_| ()).ok_or(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn someone() -> Session {
+        Session {
+            server: Server {
+                url: "http://attic:8096".into(),
+                name: "attic".into(),
+                version: "12.4.0".into(),
+                id: "s1".into(),
+            },
+            user: User {
+                id: "u1".into(),
+                name: "test".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn the_new_name_keeps_the_sign_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = Store::at(dir.path().join("old"));
+        let new = Store::at(dir.path().join("new"));
+        new.take_over(&old);
+        assert!(!new.path().exists(), "nothing to bring along");
+        let id = old.device_id();
+        assert!(old.save(&someone(), "secret"));
+
+        new.take_over(&old);
+        assert_eq!(new.load().unwrap().0, someone());
+        assert_eq!(new.device_id(), id, "still the same computer");
+        assert!(old.load().is_none() && !old.path().exists());
+
+        // Never a second time: an old sign-in must not come back.
+        assert!(old.save(&someone(), "secret"));
+        new.forget();
+        new.take_over(&old);
+        assert!(new.load().is_none());
+
+        // Half a sign-in stays where it is.
+        let half = Store::at(dir.path().join("half"));
+        assert!(half.save(&someone(), "secret"));
+        half.token(&someone()).unwrap().delete_credential().unwrap();
+        let third = Store::at(dir.path().join("third"));
+        third.take_over(&half);
+        assert!(!third.path().exists() && half.path().exists());
+    }
+
+    #[test]
+    fn remembers_and_forgets() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("new"));
+        assert!(store.load().is_none());
+        let id = store.device_id();
+        assert_eq!(store.device_id(), id);
+        let session = someone();
+        assert!(store.save(&session, "very-secret"));
+        assert_eq!(store.load().unwrap().0, session);
+        let file = std::fs::read_to_string(store.path()).unwrap();
+        assert!(
+            !file.contains("very-secret"),
+            "the token must not be in the file"
+        );
+        store.forget();
+        assert!(store.load().is_none());
+        assert_eq!(store.device_id(), id, "still the same computer");
+        std::fs::write(store.path(), "{broken").unwrap();
+        assert!(store.load().is_none());
+    }
+}

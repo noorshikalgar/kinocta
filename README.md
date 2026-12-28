@@ -1,0 +1,124 @@
+<p align="center">
+  <img src="assets/icon/icon.svg" width="112" alt="">
+</p>
+
+<h1 align="center">Kinocta</h1>
+
+<p align="center">
+  A fast Jellyfin app for Windows, written in Rust.
+</p>
+
+<p align="center">
+  <a href="https://github.com/noorshikalgar/kinocta/releases/latest"><b>Download</b></a>
+  &nbsp;·&nbsp;
+  <a href="https://noorshikalgar.github.io/kinocta/">Website</a>
+  &nbsp;·&nbsp;
+  <a href="#build-it-yourself">Build it yourself</a>
+</p>
+
+![The Home page](site/img/home.webp)
+
+Kinocta plays the films and shows on your own [Jellyfin](https://jellyfin.org) server in a native Windows app.
+
+## Why Rust
+
+- **Starts fast.** The window is open about 0.3 seconds after the click.
+- **Native.** A compiled program, with no browser inside. The setup file is 17 MB, video engine included.
+- **Smooth.** The graphics card draws the interface, and only the rows on screen are drawn, so long lists scroll well.
+
+## Features
+
+- **Original quality.** The mpv engine plays your files as they are, with video decoding on the graphics card. Your server does not convert anything.
+- **Subtitles and audio.** Change track, subtitle size and timing while you watch. Languages are remembered for each show.
+- **Next episode.** A card at the credits, skip intro, and the episode list inside the player.
+- **Home.** What you are watching, the next episodes, your watchlist and what is new.
+- **Library.** Search, sorting, genres, and a button that hides what you have watched.
+- **Shows.** Each show opens at your next episode. Jump to any episode by number.
+- **Watchlist.** For films, shows, one season or a single episode.
+- **Sign in** with Quick Connect or a password. Servers on your network are found for you.
+
+| | |
+|---|---|
+| ![A show with its seasons and episodes](site/img/show.webp) | ![Subtitles panel over the film](site/img/subtitles.webp) |
+| ![All films](site/img/films.webp) | ![Episodes panel in the player](site/img/episodes.webp) |
+
+<sub>The films, shows and people in these pictures are invented.</sub>
+
+## Install
+
+1. Download `Kinocta-Setup` from the [latest release](https://github.com/noorshikalgar/kinocta/releases/latest) and open it. It installs for your user only and does not need an administrator.
+2. The setup file is not signed, so Windows may show a warning. Choose **More info**, then **Run anyway**.
+3. Choose your server or type its address, then sign in.
+
+You need 64-bit Windows 10 or 11.
+
+## Keys in the player
+
+| Key | |
+|---|---|
+| `Space` or `K` | Play or pause |
+| `←` `→` | 10 seconds back, 30 seconds forward |
+| `↑` `↓` | Louder, quieter |
+| `M` | Sound off |
+| `F` | Full screen |
+| `E` `A` `C` `I` | Episodes, audio, subtitles, file details |
+| `N` | Next episode |
+| `S` | Skip the intro, if your server knows where it is |
+| `Esc` | Close the panel, leave full screen, go back |
+
+On the other pages: `Ctrl+K` search, `Alt+←` back, `F5` load again.
+
+## Privacy
+
+Only your sign-in is kept on the computer. The key to your account is in Windows Credential Manager. No posters, lists or films are saved to disk. Your place, watchlist and language choices are saved on your own server. Kinocta talks to that server only.
+
+## Not there yet
+
+- HDR is not tested.
+- No lower quality for slow connections: the original file is always played.
+- No music, photos or live TV.
+- Windows only.
+
+## Build it yourself
+
+You need [Rust](https://rustup.rs) (the right version is picked for you), the Visual Studio C++ build tools, and `libmpv-2.dll` for 64-bit Windows (see [mpv.io](https://mpv.io/installation/)) in the `vendor` folder.
+
+```powershell
+cargo run --release
+```
+
+To run the tests:
+
+```powershell
+cargo test
+```
+
+To make the setup file, with Python and [NSIS](https://nsis.sourceforge.io) installed:
+
+```powershell
+pwsh tools/pack.ps1
+```
+
+<details>
+<summary>How the pictures were made</summary>
+
+`tools/demo` draws an invented library and serves it like a Jellyfin server on your own computer. It needs Python with Pillow, and Microsoft Edge.
+
+```powershell
+python tools/demo/art.py target/demo
+python tools/demo/server.py target/demo 8098
+```
+
+Then type `127.0.0.1:8098` as the server in Kinocta. Playing needs a video named `film.mkv` in `target/demo`.
+
+</details>
+
+## Thanks to
+
+[Jellyfin](https://jellyfin.org), [mpv](https://mpv.io) (the video engine, used under the LGPL), [GPUI](https://www.gpui.rs) from Zed, and [Lucide](https://lucide.dev) for the icons.
+
+Kinocta is not made by or connected to the Jellyfin project.
+
+## Licence
+
+[GPL-3.0](LICENSE). You may use, change and share Kinocta. Versions you share must stay open under the same licence.

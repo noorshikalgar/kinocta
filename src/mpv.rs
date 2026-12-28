@@ -1,0 +1,571 @@
+//! The video engine: libmpv, loaded when the first film starts, drawing into
+//! a child window of ours. Windows only for now.
+
+use std::ffi::{c_char, c_double, c_int, c_void, CStr, CString};
+use std::path::PathBuf;
+
+/// What happened since the last look.
+#[derive(Debug, PartialEq)]
+pub enum Event {
+    Loaded,
+    /// There is a picture now.
+    Shown,
+    Ended,
+    Failed(String),
+    Number(&'static str, f64),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Track {
+    pub audio: bool,
+    pub id: i64,
+    pub name: String,
+    /// Language and title, to find the same track in the next episode.
+    pub key: String,
+    pub on: bool,
+}
+
+/// Numbers and yes/no values the player page shows.
+const WATCHED: [&str; 7] = [
+    "time-pos",
+    "duration",
+    "pause",
+    "volume",
+    "mute",
+    "paused-for-cache",
+    "track-list/count",
+];
+
+#[repr(C)]
+struct RawEvent {
+    id: c_int,
+    error: c_int,
+    user: u64,
+    data: *mut c_void,
+}
+
+#[repr(C)]
+struct RawProperty {
+    _name: *const c_char,
+    format: c_int,
+    data: *mut c_void,
+}
+
+#[repr(C)]
+struct RawEnd {
+    reason: c_int,
+    error: c_int,
+}
+
+/// x, y, width, height in real screen dots inside our window.
+pub type Rect = (i32, i32, i32, i32);
+
+type Handle = *mut c_void;
+
+struct Calls {
+    create: unsafe extern "C" fn() -> Handle,
+    initialize: unsafe extern "C" fn(Handle) -> c_int,
+    set_option: unsafe extern "C" fn(Handle, *const c_char, *const c_char) -> c_int,
+    command: unsafe extern "C" fn(Handle, u64, *const *const c_char) -> c_int,
+    get: unsafe extern "C" fn(Handle, *const c_char) -> *mut c_char,
+    free: unsafe extern "C" fn(*mut c_void),
+    observe: unsafe extern "C" fn(Handle, u64, *const c_char, c_int) -> c_int,
+    wait: unsafe extern "C" fn(Handle, c_double) -> *mut RawEvent,
+    destroy: unsafe extern "C" fn(Handle),
+    explain: unsafe extern "C" fn(c_int) -> *const c_char,
+}
+
+const FLAG: c_int = 3;
+const DOUBLE: c_int = 5;
+
+fn places() -> Vec<PathBuf> {
+    let name = "libmpv-2.dll";
+    let mut l: Vec<PathBuf> = vec![];
+    l.extend(std::env::var_os("KINOCTA_MPV").map(PathBuf::from));
+    if let Some(d) = std::env::current_exe()
+        .ok()
+        .as_deref()
+        .and_then(|e| e.parent())
+    {
+        l.push(d.join(name));
+    }
+    if cfg!(debug_assertions) {
+        l.push(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("vendor")
+                .join(name),
+        );
+    }
+    l.retain(|p| p.is_file());
+    l
+}
+
+fn calls() -> Option<&'static Calls> {
+    static CALLS: std::sync::OnceLock<Option<Calls>> = std::sync::OnceLock::new();
+    CALLS
+        .get_or_init(|| {
+            if cfg!(test) {
+                return None;
+            }
+            places().iter().find_map(|p| unsafe {
+                let lib = Box::leak(Box::new(libloading::Library::new(p).ok()?));
+                Some(Calls {
+                    create: *lib.get(b"mpv_create\0").ok()?,
+                    initialize: *lib.get(b"mpv_initialize\0").ok()?,
+                    set_option: *lib.get(b"mpv_set_option_string\0").ok()?,
+                    command: *lib.get(b"mpv_command_async\0").ok()?,
+                    get: *lib.get(b"mpv_get_property_string\0").ok()?,
+                    free: *lib.get(b"mpv_free\0").ok()?,
+                    observe: *lib.get(b"mpv_observe_property\0").ok()?,
+                    wait: *lib.get(b"mpv_wait_event\0").ok()?,
+                    destroy: *lib.get(b"mpv_terminate_destroy\0").ok()?,
+                    explain: *lib.get(b"mpv_error_string\0").ok()?,
+                })
+            })
+        })
+        .as_ref()
+}
+
+pub struct Mpv {
+    c: &'static Calls,
+    h: Handle,
+    pane: pane::Pane,
+}
+
+impl Mpv {
+    /// `None` when there is no video library on this computer.
+    pub fn new(window: &gpui_kit::Window) -> Option<Self> {
+        let c = calls()?;
+        let pane = pane::Pane::new(window)?;
+        let h = unsafe { (c.create)() };
+        if h.is_null() {
+            return None;
+        }
+        let this = Self { c, h, pane };
+        for (k, v) in [
+            ("wid", this.pane.id().to_string().as_str()),
+            ("vo", "gpu-next,gpu"),
+            ("hwdec", "auto-safe"),
+            // Let Windows show HDR films as HDR where the screen can.
+            ("target-colorspace-hint", "yes"),
+            ("idle", "yes"),
+            ("keep-open", "no"),
+            ("config", "no"),
+            ("terminal", "no"),
+            ("ytdl", "no"),
+            ("osc", "no"),
+            ("osd-level", "0"),
+            ("input-default-bindings", "no"),
+            ("input-vo-keyboard", "no"),
+            ("input-cursor", "no"),
+            ("cursor-autohide", "no"),
+            ("demuxer-max-bytes", "200MiB"),
+            ("volume-max", "100"),
+        ] {
+            this.option(k, v);
+        }
+        if unsafe { (c.initialize)(h) } < 0 {
+            return None;
+        }
+        for (i, name) in WATCHED.iter().enumerate() {
+            let name = CString::new(*name).unwrap();
+            let yes_no = matches!(name.to_bytes(), b"pause" | b"mute" | b"paused-for-cache");
+            let format = if yes_no { FLAG } else { DOUBLE };
+            unsafe { (c.observe)(h, i as u64 + 1, name.as_ptr(), format) };
+        }
+        Some(this)
+    }
+
+    fn option(&self, k: &str, v: &str) {
+        let (k, v) = (CString::new(k).unwrap(), CString::new(v).unwrap());
+        unsafe { (self.c.set_option)(self.h, k.as_ptr(), v.as_ptr()) };
+    }
+
+    /// Never waits for the video engine.
+    pub fn run(&self, words: &[&str]) {
+        let own: Vec<CString> = words.iter().filter_map(|w| CString::new(*w).ok()).collect();
+        let mut raw: Vec<*const c_char> = own.iter().map(|w| w.as_ptr()).collect();
+        raw.push(std::ptr::null());
+        unsafe { (self.c.command)(self.h, 0, raw.as_ptr()) };
+    }
+
+    pub fn set(&self, name: &str, value: &str) {
+        self.run(&["set", name, value]);
+    }
+
+    /// `authorization` goes in a header, never into the address.
+    pub fn open(&self, url: &str, authorization: &str, start: f64) {
+        self.run(&["change-list", "http-header-fields", "clr", ""]);
+        let header = format!("Authorization: {authorization}");
+        self.run(&["change-list", "http-header-fields", "append", &header]);
+        self.set("start", &format!("{start:.3}"));
+        self.set("pause", "no");
+        self.run(&["loadfile", url]);
+    }
+
+    fn get(&self, name: &str) -> Option<String> {
+        let name = CString::new(name).ok()?;
+        unsafe {
+            let p = (self.c.get)(self.h, name.as_ptr());
+            if p.is_null() {
+                return None;
+            }
+            let s = CStr::from_ptr(p).to_string_lossy().into_owned();
+            (self.c.free)(p.cast());
+            Some(s)
+        }
+    }
+
+    pub fn tracks(&self) -> Vec<Track> {
+        let n: usize = self
+            .get("track-list/count")
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0);
+        let mut l = vec![];
+        for i in 0..n {
+            let g = |k: &str| self.get(&format!("track-list/{i}/{k}"));
+            let audio = match g("type").as_deref() {
+                Some("audio") => true,
+                Some("sub") => false,
+                _ => continue,
+            };
+            let Some(id) = g("id").and_then(|s| s.parse().ok()) else {
+                continue;
+            };
+            let (title, code) = (g("title"), g("lang"));
+            let key = format!(
+                "{}|{}",
+                code.clone().unwrap_or_default(),
+                title.clone().unwrap_or_default()
+            );
+            let lang = code.map(|l| language(&l));
+            let mut name = match (title.filter(|t| !t.is_empty()), lang) {
+                (Some(t), Some(l)) if t.to_lowercase().contains(&l.to_lowercase()) => t,
+                (Some(t), Some(l)) => format!("{l}, {t}"),
+                (Some(t), None) => t,
+                (None, Some(l)) => l,
+                (None, None) => format!("Track {id}"),
+            };
+            if let Some(n) = g("demux-channel-count").and_then(|s| s.parse::<u32>().ok()) {
+                let ch = channels(n);
+                if audio && !name.to_lowercase().contains(&ch) {
+                    name = format!("{name}, {ch}");
+                }
+            }
+            l.push(Track {
+                audio,
+                id,
+                name,
+                key,
+                on: g("selected").as_deref() == Some("yes"),
+            });
+        }
+        l
+    }
+
+    /// What is playing and how, as (what, value). For the curious.
+    pub fn facts(&self) -> Vec<(&'static str, String)> {
+        let g = |k: &str| self.get(k).filter(|v| !v.is_empty());
+        let n = |k: &str| g(k).and_then(|v| v.parse::<f64>().ok());
+        let rate = |k: &str| {
+            n(k).filter(|b| *b > 0.).map(|b| match b {
+                b if b >= 1e6 => format!("{:.1} Mbit/s", b / 1e6),
+                b => format!("{:.0} kbit/s", b / 1e3),
+            })
+        };
+        let join = |l: Vec<Option<String>>| l.into_iter().flatten().collect::<Vec<_>>().join(", ");
+        let light = g("video-params/gamma").map(|g| match g.as_str() {
+            "pq" => "HDR10".to_owned(),
+            "hlg" => "HDR (HLG)".into(),
+            _ => "SDR".into(),
+        });
+        let l = vec![
+            (
+                "Picture",
+                join(vec![
+                    g("width")
+                        .zip(g("height"))
+                        .map(|(w, h)| format!("{w} × {h}")),
+                    light,
+                ]),
+            ),
+            (
+                "Video",
+                join(vec![
+                    g("video-format").map(|c| codec(&c)),
+                    n("container-fps").map(|f| {
+                        let s = format!("{f:.2}");
+                        format!("{} fps", s.trim_end_matches('0').trim_end_matches('.'))
+                    }),
+                    rate("video-bitrate"),
+                ]),
+            ),
+            (
+                "Decoded by",
+                match g("hwdec-current").filter(|h| h != "no") {
+                    Some(_) => "Graphics card".into(),
+                    None => "Processor".into(),
+                },
+            ),
+            (
+                "Sound",
+                join(vec![
+                    g("audio-codec-name").map(|c| codec(&c)),
+                    n("audio-params/channel-count").map(|c| channels(c as u32)),
+                    rate("audio-bitrate"),
+                ]),
+            ),
+            (
+                "Loaded ahead",
+                n("demuxer-cache-duration").map_or(String::new(), |s| match s {
+                    s if s < 90. => format!("{s:.0} s"),
+                    s => format!("{:.0} min", s / 60.),
+                }),
+            ),
+            ("Frames lost", g("frame-drop-count").unwrap_or_default()),
+            (
+                "File",
+                join(vec![
+                    g("file-format").map(|f| match f.as_str() {
+                        f if f.contains("matroska") => "MKV".to_owned(),
+                        f if f.contains("mp4") => "MP4".into(),
+                        f => f.to_uppercase(),
+                    }),
+                    n("file-size").map(|s| format!("{:.1} GB", s / 1e9)),
+                ]),
+            ),
+        ];
+        l.into_iter().filter(|f| !f.1.is_empty()).collect()
+    }
+
+    /// Everything that happened, without waiting.
+    pub fn events(&self) -> Vec<Event> {
+        let mut l = vec![];
+        loop {
+            let e = unsafe { &*(self.c.wait)(self.h, 0.) };
+            match e.id {
+                0 | 1 => return l,
+                8 => l.push(Event::Loaded),
+                21 => l.push(Event::Shown),
+                7 if !e.data.is_null() => {
+                    let end = unsafe { &*e.data.cast::<RawEnd>() };
+                    match end.reason {
+                        0 => l.push(Event::Ended),
+                        4 => {
+                            let s = unsafe { CStr::from_ptr((self.c.explain)(end.error)) };
+                            l.push(Event::Failed(s.to_string_lossy().into_owned()));
+                        }
+                        _ => {}
+                    }
+                }
+                22 if !e.data.is_null() => {
+                    let p = unsafe { &*e.data.cast::<RawProperty>() };
+                    if p.data.is_null() {
+                        continue;
+                    }
+                    let n = match p.format {
+                        DOUBLE => unsafe { *p.data.cast::<f64>() },
+                        FLAG => unsafe { *p.data.cast::<c_int>() }.into(),
+                        _ => continue,
+                    };
+                    if let Some(name) = WATCHED.get(e.user as usize - 1) {
+                        l.push(Event::Number(name, n));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn pane(&self) -> isize {
+        self.pane.id()
+    }
+
+    pub fn show(&self, on: bool) {
+        self.pane.show(on);
+    }
+}
+
+impl Drop for Mpv {
+    fn drop(&mut self) {
+        self.pane.show(false);
+        // Stopping can take a moment and needs our window to keep answering.
+        let (h, destroy, pane) = (self.h as usize, self.c.destroy, self.pane.id());
+        std::thread::spawn(move || {
+            unsafe { destroy(h as Handle) };
+            pane::close(pane);
+        });
+    }
+}
+
+fn channels(n: u32) -> String {
+    match n {
+        1 => "mono".into(),
+        2 => "stereo".into(),
+        6 => "5.1".into(),
+        8 => "7.1".into(),
+        n => format!("{n} channels"),
+    }
+}
+
+fn codec(name: &str) -> String {
+    match name {
+        "hevc" => "H.265".into(),
+        "h264" => "H.264".into(),
+        "eac3" => "Dolby Digital Plus".into(),
+        "ac3" => "Dolby Digital".into(),
+        "truehd" => "Dolby TrueHD".into(),
+        "mpeg4" => "MPEG-4".into(),
+        n => n.to_uppercase(),
+    }
+}
+
+pub fn language(code: &str) -> String {
+    let name = match code.get(..code.len().min(3)).unwrap_or(code) {
+        "eng" | "en" => "English",
+        "jpn" | "ja" => "Japanese",
+        "hin" | "hi" => "Hindi",
+        "urd" | "ur" => "Urdu",
+        "ger" | "deu" | "de" => "German",
+        "fre" | "fra" | "fr" => "French",
+        "spa" | "es" => "Spanish",
+        "ita" | "it" => "Italian",
+        "por" | "pt" => "Portuguese",
+        "rus" | "ru" => "Russian",
+        "kor" | "ko" => "Korean",
+        "chi" | "zho" | "zh" => "Chinese",
+        "ara" | "ar" => "Arabic",
+        "tam" | "ta" => "Tamil",
+        "tel" | "te" => "Telugu",
+        "mal" | "ml" => "Malayalam",
+        "mar" | "mr" => "Marathi",
+        "ben" | "bn" => "Bengali",
+        "guj" | "gu" => "Gujarati",
+        "kan" | "kn" => "Kannada",
+        "pan" | "pa" => "Punjabi",
+        "tur" | "tr" => "Turkish",
+        "fas" | "per" | "fa" => "Persian",
+        "heb" | "he" => "Hebrew",
+        "ind" | "id" => "Indonesian",
+        "may" | "msa" | "ms" => "Malay",
+        "fil" => "Filipino",
+        "tha" | "th" => "Thai",
+        "vie" | "vi" => "Vietnamese",
+        "dut" | "nld" | "nl" => "Dutch",
+        "swe" | "sv" => "Swedish",
+        "nor" | "nob" | "nno" | "no" => "Norwegian",
+        "dan" | "da" => "Danish",
+        "fin" | "fi" => "Finnish",
+        "ice" | "isl" | "is" => "Icelandic",
+        "pol" | "pl" => "Polish",
+        "cze" | "ces" | "cs" => "Czech",
+        "slo" | "slk" | "sk" => "Slovak",
+        "slv" | "sl" => "Slovenian",
+        "hrv" | "hr" => "Croatian",
+        "srp" | "sr" => "Serbian",
+        "hun" | "hu" => "Hungarian",
+        "rum" | "ron" | "ro" => "Romanian",
+        "bul" | "bg" => "Bulgarian",
+        "gre" | "ell" | "el" => "Greek",
+        "ukr" | "uk" => "Ukrainian",
+        "est" | "et" => "Estonian",
+        "lav" | "lv" => "Latvian",
+        "lit" | "lt" => "Lithuanian",
+        "cat" | "ca" => "Catalan",
+        "baq" | "eus" | "eu" => "Basque",
+        "glg" | "gl" => "Galician",
+        "und" => "Unknown language",
+        _ => return code.to_owned(),
+    };
+    name.to_owned()
+}
+
+#[cfg(windows)]
+pub mod pane {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::Rect;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    /// An empty child window for the video. It is switched off for input, so
+    /// the mouse goes straight through to our own window.
+    pub struct Pane(isize);
+
+    impl Pane {
+        pub fn new(window: &gpui_kit::Window) -> Option<Self> {
+            let RawWindowHandle::Win32(h) = HasWindowHandle::window_handle(window).ok()?.as_raw()
+            else {
+                return None;
+            };
+            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            let pane = unsafe {
+                CreateWindowExW(
+                    0,
+                    class.as_ptr(),
+                    std::ptr::null(),
+                    WS_CHILD | WS_DISABLED | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                    0,
+                    0,
+                    16,
+                    9,
+                    h.hwnd.get() as _,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                )
+            };
+            (!pane.is_null()).then_some(Self(pane as isize))
+        }
+
+        pub fn id(&self) -> isize {
+            self.0
+        }
+
+        pub fn show(&self, on: bool) {
+            unsafe { ShowWindowAsync(self.0 as _, if on { SW_SHOWNA } else { SW_HIDE }) };
+        }
+    }
+
+    pub fn arrange(id: isize, (x, y, w, h): Rect) {
+        let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS;
+        unsafe { SetWindowPos(id as _, std::ptr::null_mut(), x, y, w, h, flags) };
+    }
+
+    /// The mouse pointer, hidden while a film fills the screen.
+    pub fn pointer(on: bool) {
+        static HIDDEN: AtomicBool = AtomicBool::new(false);
+        // Windows counts these calls, so only on a change.
+        if HIDDEN.swap(!on, Ordering::Relaxed) == on {
+            unsafe { ShowCursor(on.into()) };
+        }
+    }
+
+    /// From any thread: the window's own thread takes it down.
+    pub fn close(id: isize) {
+        unsafe { PostMessageW(id as _, WM_CLOSE, 0, 0) };
+    }
+}
+
+#[cfg(not(windows))]
+pub mod pane {
+    pub struct Pane;
+
+    impl Pane {
+        pub fn new(_: &gpui_kit::Window) -> Option<Self> {
+            None
+        }
+
+        pub fn id(&self) -> isize {
+            0
+        }
+
+        pub fn show(&self, _: bool) {}
+    }
+
+    pub fn arrange(_: isize, _: super::Rect) {}
+
+    pub fn pointer(_: bool) {}
+
+    pub fn close(_: isize) {}
+}

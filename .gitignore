@@ -1,0 +1,11 @@
+/target
+*.pdb
+.env
+.env.*
+/.idea
+/.vscode
+.DS_Store
+Thumbs.db
+/shots
+/vendor/libmpv-2.dll
+/dist

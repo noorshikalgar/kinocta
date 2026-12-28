@@ -1,0 +1,2433 @@
+//! Everything after the sign-in: Home, films, shows, search, one film or
+//! show, and the way into the player.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui_kit::component::button::Button;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{h_flex, v_flex, Disableable};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+
+use crate::api::{Client, Error, Result};
+use crate::library::{Item, Kind, Library, Shape};
+use crate::motion::{self, Motion, QUICK, TRAVEL};
+use crate::pictures::Pictures;
+use crate::player::{Closed, Player};
+use crate::session::Session;
+use crate::theme::{self, size as ts};
+use crate::ui;
+
+/// Passing the mouse over a card does nothing; resting on it does.
+const DWELL: Duration = Duration::from_millis(280);
+const TYPING: Duration = Duration::from_millis(250);
+const POSTER: (f32, f32) = (150., 225.);
+const STILL: (f32, f32) = (256., 144.);
+const EPISODE: f32 = 116.;
+
+pub struct SignOut;
+
+enum Load<T> {
+    Wait,
+    Ready(T),
+    Bad(Error),
+}
+
+type List = Load<Arc<Vec<Item>>>;
+
+impl<T> Load<T> {
+    fn ready(&self) -> Option<&T> {
+        match self {
+            Load::Ready(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// A failed refresh does not take away what is already on screen.
+    fn take(&mut self, r: Result<T>) {
+        match (r, &self) {
+            (Ok(t), _) => *self = Load::Ready(t),
+            (Err(_), Load::Ready(_)) => {}
+            (Err(e), _) => *self = Load::Bad(e),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+enum Page {
+    Home,
+    Films,
+    Shows,
+    Search,
+    /// One film or show, by id.
+    Item(String),
+    Account,
+}
+
+/// The rows of Home, in order.
+#[derive(Clone, Copy, PartialEq)]
+enum Row {
+    Resume,
+    Next,
+    Watchlist,
+    Films,
+    Shows,
+}
+
+const ROWS: [(Row, &str, &str); 5] = [
+    (Row::Resume, "Continue", "resume"),
+    (Row::Next, "Next episodes", "next"),
+    (Row::Watchlist, "Watchlist", "watchlist"),
+    (Row::Films, "New films", "new-films"),
+    (Row::Shows, "New episodes", "new-episodes"),
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Order {
+    #[default]
+    Name,
+    Added,
+    Rating,
+    Year,
+}
+
+const ORDERS: [(Order, &str); 4] = [
+    (Order::Name, "Name"),
+    (Order::Added, "Newest here"),
+    (Order::Rating, "Best rated"),
+    (Order::Year, "Year"),
+];
+
+/// How a grid is sorted, and what it leaves out.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Sift {
+    order: Order,
+    genre: Option<String>,
+    unwatched: bool,
+}
+
+impl Sift {
+    fn apply(&self, l: &[Item]) -> Vec<Item> {
+        let fits = |i: &&Item| {
+            let genre = self.genre.as_ref();
+            !(self.unwatched && i.user_data.played) && genre.is_none_or(|g| i.genres.contains(g))
+        };
+        let mut l: Vec<Item> = l.iter().filter(fits).cloned().collect();
+        // Sorting keeps the name order among equals. Unknown goes last.
+        match self.order {
+            Order::Name => {}
+            Order::Added => l.sort_by(|a, b| b.date_created.cmp(&a.date_created)),
+            Order::Rating => l.sort_by(|a, b| {
+                let r = |i: &Item| i.community_rating.unwrap_or(-1.);
+                r(b).total_cmp(&r(a))
+            }),
+            Order::Year => l.sort_by_key(|i| std::cmp::Reverse(i.year)),
+        }
+        l
+    }
+}
+
+struct Detail {
+    item: Item,
+    episodes: List,
+    next: Option<Item>,
+    similar: Vec<Item>,
+    /// The rows under a film.
+    rows: [ScrollHandle; 2],
+    season: Option<i64>,
+    /// The seasons themselves, for the watchlist.
+    seasons: Vec<Item>,
+    /// The episode somebody asked to go to.
+    goal: Option<String>,
+    list: UniformListScrollHandle,
+    /// The row of seasons.
+    strip: ScrollHandle,
+    /// The list still has to move to the episode to watch next.
+    find_place: bool,
+}
+
+pub struct Browse {
+    library: Library,
+    session: Session,
+    pictures: Entity<Pictures>,
+    page: Page,
+    back: Vec<Page>,
+    rows: [List; 5],
+    slides: [ScrollHandle; 5],
+    /// How far Home, the search and the text of an item are scrolled.
+    scrolls: [ScrollHandle; 3],
+    films: List,
+    shows: List,
+    grids: [UniformListScrollHandle; 2],
+    sifts: [Sift; 2],
+    /// The sorted grids. Made again when the list or the wishes change.
+    sifted: [Option<Arc<Vec<Item>>>; 2],
+    details: HashMap<String, Detail>,
+    query: Entity<InputState>,
+    goto: Entity<InputState>,
+    goto_error: Option<SharedString>,
+    /// Goes up with every new page, so that each one arrives anew.
+    turn: usize,
+    goto_turn: usize,
+    /// A row of cards on its way: which, from where, to where.
+    glide: Option<(ScrollHandle, f32, f32, Motion)>,
+    found: Option<List>,
+    searching: Task<()>,
+    chosen: Option<Item>,
+    behind: (Option<String>, Option<String>),
+    dwell: Task<()>,
+    note: Option<SharedString>,
+    player: Option<(Entity<Player>, Subscription)>,
+    focus: FocusHandle,
+    _watch: Vec<Subscription>,
+}
+
+impl EventEmitter<SignOut> for Browse {}
+
+impl Browse {
+    pub fn new(
+        session: Session,
+        client: Client,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let pictures = cx.new(|cx| Pictures::new(client.clone(), cx));
+        let query = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let goto = cx.new(|cx| InputState::new(window, cx).placeholder("Go to episode"));
+        let watch = vec![
+            cx.subscribe(&goto, |this, _, e: &InputEvent, cx| {
+                if let InputEvent::Change | InputEvent::PressEnter { .. } = e {
+                    this.go_to(cx);
+                }
+            }),
+            cx.observe(&pictures, |_, _, cx| cx.notify()),
+            // The thing with the focus went away, like the player's controls
+            // in full screen. Without this no key would work any more.
+            cx.on_focus_lost(window, |this, window, cx| match &this.player {
+                Some((p, _)) => p.read(cx).focus_handle(cx).focus(window, cx),
+                None => this.focus.focus(window, cx),
+            }),
+            cx.subscribe(&query, |this, _, e: &InputEvent, cx| {
+                if let InputEvent::Change = e {
+                    this.search(cx);
+                }
+            }),
+        ];
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let mut this = Self {
+            library: Library {
+                client,
+                user: session.user.id.clone(),
+            },
+            session,
+            pictures,
+            page: Page::Home,
+            back: vec![],
+            rows: [Load::Wait, Load::Wait, Load::Wait, Load::Wait, Load::Wait],
+            slides: Default::default(),
+            scrolls: Default::default(),
+            films: Load::Wait,
+            shows: Load::Wait,
+            grids: [
+                UniformListScrollHandle::new(),
+                UniformListScrollHandle::new(),
+            ],
+            sifts: Default::default(),
+            sifted: Default::default(),
+            details: HashMap::new(),
+            query,
+            goto,
+            goto_error: None,
+            turn: 0,
+            goto_turn: 0,
+            glide: None,
+            found: None,
+            searching: Task::ready(()),
+            chosen: None,
+            behind: (None, None),
+            dwell: Task::ready(()),
+            note: None,
+            player: None,
+            focus,
+            _watch: watch,
+        };
+        this.load_home(cx);
+        this
+    }
+
+    /// Asks the server away from the interface, then hands over the answer.
+    fn ask<T: Send + 'static>(
+        &self,
+        cx: &mut Context<Self>,
+        question: impl FnOnce(Library) -> Result<T> + Send + 'static,
+        answer: impl FnOnce(&mut Self, Result<T>, &mut Context<Self>) + 'static,
+    ) {
+        let library = self.library.clone();
+        cx.spawn(async move |this, cx| {
+            let r = cx
+                .background_executor()
+                .spawn(async move { question(library) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                answer(this, r, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn load_home(&mut self, cx: &mut Context<Self>) {
+        for (i, (row, ..)) in ROWS.into_iter().enumerate() {
+            if let Load::Bad(_) = self.rows[i] {
+                self.rows[i] = Load::Wait;
+            }
+            let question = move |l: Library| match row {
+                Row::Resume => l.resume(),
+                Row::Next => l.next_up(),
+                Row::Watchlist => l.watchlist(),
+                Row::Films => l.newest(Kind::Movie),
+                Row::Shows => l.newest(Kind::Episode),
+            };
+            self.ask(cx, question, move |this, r, _| {
+                this.rows[i].take(r.map(Arc::new))
+            });
+        }
+        cx.notify();
+    }
+
+    fn load_all(&mut self, kind: Kind, cx: &mut Context<Self>) {
+        let list = if kind == Kind::Movie {
+            &mut self.films
+        } else {
+            &mut self.shows
+        };
+        if let Load::Bad(_) = list {
+            *list = Load::Wait;
+        }
+        self.ask(
+            cx,
+            move |l| l.all(kind),
+            move |this, r, _| {
+                let list = if kind == Kind::Movie {
+                    &mut this.films
+                } else {
+                    &mut this.shows
+                };
+                list.take(r.map(Arc::new));
+                this.sifted = Default::default();
+            },
+        );
+    }
+
+    fn load_item(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(d) = self.details.get_mut(id) else {
+            return;
+        };
+        if let Load::Bad(_) = d.episodes {
+            d.episodes = Load::Wait;
+        }
+        let show = d.item.kind == Kind::Series;
+        let (a, b) = (id.to_owned(), id.to_owned());
+        self.ask(
+            cx,
+            move |l| l.item(&a),
+            move |this, r, _| {
+                if let (Ok(i), Some(d)) = (r, this.details.get_mut(&b)) {
+                    d.item = i;
+                }
+            },
+        );
+        if !show {
+            let (a, b) = (id.to_owned(), id.to_owned());
+            self.ask(
+                cx,
+                move |l| l.similar(&a),
+                move |this, r, _| {
+                    if let (Ok(l), Some(d)) = (r, this.details.get_mut(&b)) {
+                        d.similar = l;
+                    }
+                },
+            );
+            return;
+        }
+        let (a, b) = (id.to_owned(), id.to_owned());
+        self.ask(
+            cx,
+            move |l| l.seasons(&a),
+            move |this, r, _| {
+                if let (Ok(l), Some(d)) = (r, this.details.get_mut(&b)) {
+                    d.seasons = l;
+                }
+            },
+        );
+        let (a, b) = (id.to_owned(), id.to_owned());
+        self.ask(
+            cx,
+            move |l| l.next_of(&a),
+            move |this, r, _| {
+                if let (Ok(n), Some(d)) = (r, this.details.get_mut(&b)) {
+                    d.next = n;
+                    d.settle();
+                }
+            },
+        );
+        let (a, b) = (id.to_owned(), id.to_owned());
+        self.ask(
+            cx,
+            move |l| l.episodes(&a),
+            move |this, r, cx| {
+                if let Some(d) = this.details.get_mut(&b) {
+                    d.episodes.take(r.map(Arc::new));
+                    d.settle();
+                    // The row of seasons can only scroll once it has been
+                    // drawn, so draw a second time.
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(32))
+                            .await;
+                        let _ = this.update(cx, |this, cx| {
+                            if let Some(d) = this.details.get(&b) {
+                                d.show_chip();
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            },
+        );
+    }
+
+    fn search(&mut self, cx: &mut Context<Self>) {
+        let words = self.query.read(cx).value().trim().to_owned();
+        if words.is_empty() {
+            self.found = None;
+            self.searching = Task::ready(());
+            return cx.notify();
+        }
+        if self.page != Page::Search {
+            self.open_page(Page::Search, cx);
+        }
+        if self.found.is_none() {
+            self.found = Some(Load::Wait);
+        }
+        let library = self.library.clone();
+        self.searching = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TYPING).await;
+            let r = cx
+                .background_executor()
+                .spawn(async move { library.search(&words) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.found = Some(match r {
+                    Ok(l) => Load::Ready(Arc::new(l)),
+                    Err(e) => Load::Bad(e),
+                });
+                cx.notify();
+            });
+        });
+        cx.notify();
+    }
+
+    fn open_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        if self.page == page {
+            return;
+        }
+        match &page {
+            Page::Item(_) | Page::Search | Page::Account => self.back.push(self.page.clone()),
+            _ => self.back.clear(),
+        }
+        self.page = page;
+        self.turn += 1;
+        self.dwell = Task::ready(());
+        self.arrive(cx);
+    }
+
+    /// What is in memory shows at once; the server is asked for changes.
+    fn arrive(&mut self, cx: &mut Context<Self>) {
+        self.note = None;
+        match self.page.clone() {
+            Page::Home => self.load_home(cx),
+            Page::Films => self.load_all(Kind::Movie, cx),
+            Page::Shows => self.load_all(Kind::Series, cx),
+            Page::Item(id) => self.load_item(&id, cx),
+            Page::Search | Page::Account => {}
+        }
+        cx.notify();
+    }
+
+    fn go_back(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = self.back.pop() {
+            self.page = p;
+            self.turn += 1;
+            self.arrive(cx);
+        }
+    }
+
+    /// A film or show opens its page, a season its show, an episode plays.
+    pub fn open(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
+        if item.kind == Kind::Episode {
+            return self.play(item, None, window, cx);
+        }
+        self.open_details(item, cx);
+    }
+
+    fn open_details(&mut self, item: Item, cx: &mut Context<Self>) {
+        let season = match item.kind {
+            Kind::Season => item.number,
+            Kind::Episode => item.season,
+            _ => None,
+        };
+        let stub = match item.kind {
+            Kind::Season | Kind::Episode => item.show().unwrap_or(item),
+            _ => item,
+        };
+        let id = stub.id.clone();
+        let d = self.details.entry(id.clone()).or_insert_with(|| Detail {
+            item: stub,
+            episodes: Load::Wait,
+            next: None,
+            similar: vec![],
+            rows: Default::default(),
+            season: None,
+            seasons: vec![],
+            goal: None,
+            list: UniformListScrollHandle::new(),
+            strip: ScrollHandle::new(),
+            find_place: true,
+        });
+        if season.is_some() {
+            d.season = season;
+        }
+        self.open_page(Page::Item(id), cx);
+    }
+
+    /// `start`: seconds, or `None` to go on where the person stopped.
+    fn play(
+        &mut self,
+        item: Item,
+        start: Option<f64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let start = start.unwrap_or(item.position());
+        let show = item
+            .series_id
+            .clone()
+            .filter(|_| item.kind == Kind::Episode);
+        let known = show
+            .as_ref()
+            .and_then(|s| self.details.get(s)?.episodes.ready().cloned());
+        let at = known
+            .as_ref()
+            .and_then(|l| l.iter().position(|e| e.id == item.id));
+        let (queue, at) = match (known, at) {
+            (Some(l), Some(at)) => (l, at),
+            _ => {
+                // Start at once, the other episodes follow.
+                if let Some(show) = show {
+                    self.ask(
+                        cx,
+                        move |l| l.episodes(&show),
+                        |this, r, cx| {
+                            if let (Ok(l), Some((p, _))) = (r, &this.player) {
+                                p.update(cx, |p, cx| p.set_queue(Arc::new(l), cx));
+                            }
+                        },
+                    );
+                }
+                (Arc::new(vec![item]), 0)
+            }
+        };
+        let (library, pictures) = (self.library.clone(), self.pictures.clone());
+        let player = cx.new(|cx| Player::new(library, pictures, queue, at, start, window, cx));
+        let closed = cx.subscribe_in(&player, window, |this, _, e: &Closed, window, cx| {
+            this.player = None;
+            this.turn += 1;
+            for (id, at, done) in &e.0 {
+                this.patch(id, |i| {
+                    i.set_position(*at);
+                    i.user_data.played |= *done;
+                });
+            }
+            this.focus.focus(window, cx);
+            // The server needs a moment to write down where we stopped.
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(400))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.load_home(cx);
+                    if let Page::Item(id) = this.page.clone() {
+                        this.load_item(&id, cx);
+                    }
+                });
+            })
+            .detach();
+            cx.notify();
+        });
+        self.player = Some((player, closed));
+        cx.notify();
+    }
+
+    /// Changes one item everywhere it is shown.
+    fn patch(&mut self, id: &str, f: impl Fn(&mut Item)) {
+        self.sifted = Default::default();
+        let lists = self
+            .rows
+            .iter_mut()
+            .chain([&mut self.films, &mut self.shows]);
+        let lists = lists.chain(self.found.as_mut());
+        for l in lists.chain(self.details.values_mut().map(|d| &mut d.episodes)) {
+            if let Load::Ready(l) = l {
+                if l.iter().any(|i| i.id == id) {
+                    Arc::make_mut(l)
+                        .iter_mut()
+                        .filter(|i| i.id == id)
+                        .for_each(&f);
+                }
+            }
+        }
+        for d in self.details.values_mut() {
+            if d.item.id == id {
+                f(&mut d.item);
+            }
+            d.seasons.iter_mut().filter(|s| s.id == id).for_each(&f);
+            if let Some(n) = d.next.as_mut().filter(|n| n.id == id) {
+                f(n);
+            }
+        }
+    }
+
+    fn mark(&mut self, item: &Item, cx: &mut Context<Self>) {
+        let (on, was) = (!item.user_data.played, item.position());
+        let (id, show) = (item.id.clone(), item.series_id.clone());
+        let change = move |i: &mut Item, on: bool, at: f64| {
+            i.user_data.played = on;
+            i.set_position(at);
+        };
+        self.patch(&id, |i| change(i, on, 0.));
+        let whole_show = item.kind == Kind::Series;
+        let whole_season = item.kind == Kind::Season;
+        let q = id.clone();
+        self.ask(
+            cx,
+            move |l| l.set_played(&q, on),
+            move |this, r, cx| match r {
+                Ok(()) if whole_show => this.load_item(&id, cx),
+                Ok(()) if whole_season => {
+                    if let Some(s) = show {
+                        this.load_item(&s, cx);
+                    }
+                }
+                Ok(()) => {
+                    if let Some(s) = show {
+                        this.load_next(s, cx);
+                    }
+                }
+                Err(e) => {
+                    this.patch(&id, |i| change(i, !on, was));
+                    this.complain(e);
+                }
+            },
+        );
+        cx.notify();
+    }
+
+    fn load_next(&mut self, show: String, cx: &mut Context<Self>) {
+        let id = show.clone();
+        self.ask(
+            cx,
+            move |l| l.next_of(&show),
+            move |this, r, _| {
+                if let (Ok(n), Some(d)) = (r, this.details.get_mut(&id)) {
+                    d.next = n;
+                }
+            },
+        );
+    }
+
+    fn like(&mut self, item: &Item, cx: &mut Context<Self>) {
+        let (id, on) = (item.id.clone(), !item.liked());
+        self.patch(&id, |i| i.user_data.likes = on.then_some(true));
+        let q = id.clone();
+        self.ask(
+            cx,
+            move |l| l.set_liked(&q, on),
+            move |this, r, cx| match r {
+                Ok(()) => this.load_home(cx),
+                Err(e) => {
+                    this.patch(&id, |i| i.user_data.likes = (!on).then_some(true));
+                    this.complain(e);
+                }
+            },
+        );
+        cx.notify();
+    }
+
+    fn complain(&mut self, e: Error) {
+        let why = crate::connect::explain(e, &self.session.server.name);
+        self.note = Some(format!("Not saved. {why}").into());
+    }
+
+    /// The player wants the whole window, title bar and all.
+    pub fn immersive(&self) -> bool {
+        self.player.is_some()
+    }
+
+    /// The page in words, for the journey tests.
+    #[cfg(test)]
+    pub fn describe(&self, cx: &App) -> String {
+        if let Some((p, _)) = &self.player {
+            return p.read(cx).describe();
+        }
+        let count = |l: &List| match l {
+            Load::Wait => "waiting".to_owned(),
+            Load::Ready(l) => l.len().to_string(),
+            Load::Bad(e) => format!("{e:?}"),
+        };
+        match &self.page {
+            Page::Home => format!(
+                "home rows {}",
+                self.rows.iter().map(count).collect::<Vec<_>>().join(" ")
+            ),
+            Page::Films => {
+                let all = count(&self.films);
+                let shown = self.films.ready().map(|l| self.sifts[0].apply(l).len());
+                match shown.map(|n| n.to_string()) {
+                    Some(n) if n != all => format!("films {all}, {n} shown"),
+                    _ => format!("films {all}"),
+                }
+            }
+            Page::Shows => format!("shows {}", count(&self.shows)),
+            Page::Search => format!(
+                "found {}",
+                self.found.as_ref().map_or("nothing yet".into(), count)
+            ),
+            Page::Account => "account".into(),
+            Page::Item(id) => {
+                let d = &self.details[id];
+                format!(
+                    "{}: {} episodes, season {:?} with {}, next {}, liked {}, watched {}",
+                    d.item.name,
+                    count(&d.episodes),
+                    d.season,
+                    d.shown().len(),
+                    d.to_play().map(|n| n.code()).unwrap_or_default(),
+                    d.item.liked(),
+                    d.item.user_data.played,
+                )
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn test_library(&self) -> Library {
+        self.library.clone()
+    }
+
+    /// Is the chosen season fully in view in its row? And was it there
+    /// before any scrolling?
+    #[cfg(test)]
+    pub fn test_strip(&self) -> (bool, bool) {
+        let Page::Item(id) = &self.page else { panic!() };
+        let d = &self.details[id];
+        let chip = d.strip.bounds_for_item(d.chip()).expect("drawn");
+        let (row, by) = (d.strip.bounds(), d.strip.offset().x);
+        let seen = |by: Pixels| chip.left() + by >= row.left() && chip.right() + by <= row.right();
+        (seen(by), seen(px(0.)))
+    }
+
+    #[cfg(test)]
+    pub fn test_go(&mut self, to: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match to {
+            "home" => self.open_page(Page::Home, cx),
+            "films" => self.open_page(Page::Films, cx),
+            "shows" => self.open_page(Page::Shows, cx),
+            "back" => self.go_back(cx),
+            "only drama" => {
+                let s = Sift {
+                    genre: Some("Drama".into()),
+                    ..Default::default()
+                };
+                self.sift(0, s, cx)
+            }
+            "everything" => self.sift(0, Sift::default(), cx),
+            "like season" => {
+                let Page::Item(id) = &self.page else { panic!() };
+                let d = &self.details[id];
+                let s = d.this_season().unwrap();
+                self.like(&s, cx)
+            }
+            goto if goto.starts_with("goto ") => {
+                let words = goto[5..].to_owned();
+                self.goto.update(cx, |g, cx| g.set_value(words, window, cx));
+                self.go_to(cx)
+            }
+            "season 15 card" => {
+                let all = self.library.seasons("long").unwrap();
+                let i = all.into_iter().find(|s| s.id == "s15").unwrap();
+                self.open(i, window, cx)
+            }
+            "first show" => {
+                let i = self.shows.ready().unwrap()[0].clone();
+                self.open(i, window, cx)
+            }
+            "first resume" => {
+                let i = self.rows[0].ready().unwrap()[0].clone();
+                self.open(i, window, cx)
+            }
+            "leave" => {
+                let p = self.player.as_ref().unwrap().0.clone();
+                p.update(cx, |p, cx| p.close(window, cx))
+            }
+            _ => {
+                let Page::Item(id) = &self.page else {
+                    panic!("no item page")
+                };
+                let d = self.details.get_mut(id).unwrap();
+                match to {
+                    "like" => {
+                        let i = d.item.clone();
+                        self.like(&i, cx)
+                    }
+                    "play" => {
+                        let i = d.to_play().unwrap();
+                        self.play(i, None, window, cx)
+                    }
+                    n => d.season = n.parse().ok(),
+                }
+            }
+        }
+    }
+
+    fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let m = &e.keystroke.modifiers;
+        match e.keystroke.key.as_str() {
+            "k" | "f" if m.control => {
+                self.query.update(cx, |q, cx| q.focus(window, cx));
+            }
+            "left" if m.alt => self.go_back(cx),
+            "escape" => {
+                self.focus.focus(window, cx);
+                self.go_back(cx);
+            }
+            "f5" => self.arrive(cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn rest_on(&mut self, item: &Item, on: bool, cx: &mut Context<Self>) {
+        if !on || self.page != Page::Home {
+            self.dwell = Task::ready(());
+            return;
+        }
+        let item = item.clone();
+        self.dwell = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(DWELL).await;
+            let _ = this.update(cx, |this, cx| {
+                this.chosen = Some(item);
+                cx.notify();
+            });
+        });
+    }
+
+    fn head(&self, cx: &mut Context<Self>) -> Div {
+        let tab = |id: &'static str, words: &'static str, page: Page, cx: &mut Context<Self>| {
+            ui::chip(id, words, self.page == page, cx)
+                .on_click(cx.listener(move |this, _, _, cx| this.open_page(page.clone(), cx)))
+        };
+        h_flex()
+            .h(px(56.))
+            .px_4()
+            .gap_1()
+            .flex_shrink_0()
+            .when(!self.back.is_empty(), |d| {
+                d.child(
+                    ui::round("back", "arrow-left", "Back (Esc)", cx)
+                        .on_click(cx.listener(|this, _, _, cx| this.go_back(cx))),
+                )
+            })
+            .child(tab("home", "Home", Page::Home, cx))
+            .child(tab("films", "Films", Page::Films, cx))
+            .child(tab("shows", "Shows", Page::Shows, cx))
+            .child(div().flex_1())
+            .child(
+                div().w(px(220.)).child(
+                    Styled::h(Input::new(&self.query), px(36.))
+                        .cleanable(true)
+                        .prefix(ui::icon("search").size(px(16.))),
+                ),
+            )
+            .child(
+                ui::round("account", "user-round", "Server and account", cx)
+                    .on_click(cx.listener(|this, _, _, cx| this.open_page(Page::Account, cx))),
+            )
+    }
+
+    /// The artwork behind Home and the item page, with room to read on it.
+    fn backdrop(&mut self, cx: &mut Context<Self>) -> Option<Div> {
+        let item = match &self.page {
+            Page::Home => self.chosen(),
+            Page::Item(id) => self.details.get(id).map(|d| d.item.clone()),
+            _ => None,
+        }?;
+        let path = item.picture(Shape::Backdrop);
+        if path != self.behind.0 {
+            self.behind = (path, self.behind.0.take());
+        }
+        let mut get = |p: &Option<String>| {
+            p.as_ref()
+                .and_then(|p| self.pictures.update(cx, |l, _| l.get(p)))
+                .map(|p| p.0)
+        };
+        let (new, old) = (get(&self.behind.0), get(&self.behind.1));
+        let full = |p: Arc<RenderImage>| {
+            img(p)
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+        };
+        let shade = |angle: f32, from: u32, to: u32| {
+            div().absolute().size_full().bg(linear_gradient(
+                angle,
+                linear_color_stop(rgba(from), 0.),
+                linear_color_stop(rgba(to), 1.),
+            ))
+        };
+        let name: SharedString = self.behind.0.clone().unwrap_or_default().into();
+        Some(
+            div()
+                .absolute()
+                .size_full()
+                .overflow_hidden()
+                .when_some(old, |d, p| d.child(full(p)))
+                .when_some(new, |d, p| {
+                    d.child(div().absolute().size_full().child(full(p)).with_animation(
+                        name,
+                        Animation::new(Duration::from_millis(500)).with_easing(ease_in_out),
+                        |d, t| d.opacity(t),
+                    ))
+                })
+                .child(div().absolute().size_full().bg(rgba(0x0b0c0e73)))
+                .child(shade(90., 0x0b0c0ee6, 0x0b0c0e33))
+                .child(shade(0., 0x0b0c0ef2, 0x0b0c0e33)),
+        )
+    }
+
+    fn chosen(&self) -> Option<Item> {
+        self.chosen
+            .clone()
+            .or_else(|| self.rows.iter().find_map(|r| r.ready()?.first().cloned()))
+    }
+
+    fn trouble(&self, e: Error, cx: &mut Context<Self>) -> Div {
+        v_flex()
+            .p_6()
+            .gap_4()
+            .items_start()
+            .child(ui::line(
+                "triangle-alert",
+                theme::bad(),
+                crate::connect::explain(e, &self.session.server.name),
+            ))
+            .child(
+                ui::primary("again", cx)
+                    .label("Try again")
+                    .on_click(cx.listener(|this, _, _, cx| this.arrive(cx))),
+            )
+    }
+
+    fn card(
+        &self,
+        id: impl Into<ElementId>,
+        i: &Item,
+        shape: Shape,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let (w, h) = if shape == Shape::Poster {
+            POSTER
+        } else {
+            STILL
+        };
+        let episode = i.kind == Kind::Episode;
+        let second = match i.kind {
+            Kind::Episode => match i.progress() {
+                Some(_) => format!("{}  {}", i.code(), left(i)),
+                None => format!("{}  {}", i.code(), i.name),
+            },
+            Kind::Season => i.name.clone(),
+            _ if i.progress().is_some() => left(i),
+            _ => match (i.user_data.unplayed_item_count, i.year) {
+                (Some(n), _) if n > 0 => format!("{n} to watch"),
+                (_, Some(y)) => y.to_string(),
+                _ => String::new(),
+            },
+        };
+        let tip: SharedString = match (episode, second.is_empty()) {
+            (true, _) => format!("Play {}, {second}", i.title()).into(),
+            (_, true) => i.title().to_owned().into(),
+            _ => format!("{}, {second}", i.title()).into(),
+        };
+        let path = i.picture(shape).or_else(|| {
+            i.picture(if shape == Shape::Poster {
+                Shape::Still
+            } else {
+                Shape::Poster
+            })
+        });
+        let (a, b) = (i.clone(), i.clone());
+        v_flex()
+            .id(id)
+            .group("card")
+            .w(px(w))
+            .flex_shrink_0()
+            .gap_2()
+            .cursor_pointer()
+            .rounded(px(8.))
+            .tab_index(0)
+            .focus_visible(|s| s.bg(theme::glass_hover()))
+            .aria_label(tip.clone())
+            .child(
+                ui::art(&self.pictures, path, cx)
+                    .w(px(w))
+                    .h(px(h))
+                    .rounded(px(8.))
+                    .border_2()
+                    .border_color(rgba(0xffffff00))
+                    .group_hover("card", |s| s.border_color(theme::text()))
+                    .when_some(i.progress(), |d, p| d.child(ui::progress(p)))
+                    .when(i.user_data.played, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(6.))
+                                .right(px(6.))
+                                .size(px(24.))
+                                .rounded(px(12.))
+                                .bg(rgba(0x000000c0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(ui::icon("check").size(px(16.))),
+                        )
+                    }),
+            )
+            .child(
+                v_flex()
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(i.title().to_owned()),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .h(px(20.))
+                            .text_size(px(ts::SMALL))
+                            .text_color(theme::text_2())
+                            .child(second),
+                    ),
+            )
+            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+            .on_hover(cx.listener(move |this, on: &bool, _, cx| this.rest_on(&a, *on, cx)))
+            .on_click(cx.listener(move |this, _, w, cx| this.open(b.clone(), w, cx)))
+    }
+
+    fn slide(&mut self, h: &ScrollHandle, by: f32, cx: &mut Context<Self>) {
+        let step = (h.bounds().size.width - px(160.)).max(px(200.)) * by;
+        let x = (h.offset().x - step).clamp(-h.max_offset().x.abs(), px(0.));
+        let mut m = Motion::at(0.);
+        m.go(1., TRAVEL);
+        self.glide = Some((h.clone(), h.offset().x.into(), x.into(), m));
+        cx.notify();
+    }
+
+    /// Moves the row that is on its way a little further.
+    fn glide(&mut self, window: &Window) {
+        if let Some((h, from, to, m)) = &self.glide {
+            h.set_offset(point(px(from + (to - from) * m.now()), h.offset().y));
+            if m.moving() {
+                window.request_animation_frame();
+            } else {
+                self.glide = None;
+            }
+        }
+    }
+
+    /// A title and cards beside each other, with arrows when there are more.
+    fn row(
+        &self,
+        id: &'static str,
+        title: &'static str,
+        h: &ScrollHandle,
+        cards: Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let (at, end) = (-h.offset().x, h.max_offset().x.abs());
+        let arrow = |side: &str, icon: &str, tip: &str, by: f32, cx: &mut Context<Self>| {
+            let h = h.clone();
+            ui::round(SharedString::from(format!("{id}-{side}")), icon, tip, cx)
+                .on_click(cx.listener(move |this, _, _, cx| this.slide(&h, by, cx)))
+        };
+        v_flex()
+            .pt_5()
+            .flex_shrink_0()
+            .child(
+                h_flex()
+                    .px_6()
+                    .h(px(40.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(ts::SECTION))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .when(at > px(1.), |d| {
+                        d.child(arrow("left", "chevron-left", "Back in the row", -1., cx))
+                    })
+                    .when(end > px(1.) && at < end - px(1.), |d| {
+                        d.child(arrow("right", "chevron-right", "More in the row", 1., cx))
+                    }),
+            )
+            .child(
+                h_flex()
+                    .id(id)
+                    .items_start()
+                    .w_full()
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(h)
+                    .px_6()
+                    .pt_2()
+                    .gap_4()
+                    .children(cards),
+            )
+    }
+
+    /// Under a film: who plays in it, and what is like it.
+    fn below(&self, d: &Detail, cx: &mut Context<Self>) -> Div {
+        let actors: Vec<_> = d
+            .item
+            .people
+            .iter()
+            .filter(|p| matches!(p.kind.as_deref(), Some("Actor" | "GuestStar" | "Director")))
+            .take(24)
+            .map(|p| {
+                let role = match p.kind.as_deref() {
+                    Some("Director") => "Director".to_owned(),
+                    _ => p.role.clone().unwrap_or_default(),
+                };
+                v_flex()
+                    .w(px(120.))
+                    .flex_shrink_0()
+                    .gap_2()
+                    .child(
+                        match p.picture() {
+                            None => ui::face(),
+                            path => ui::art(&self.pictures, path, cx),
+                        }
+                        .w(px(120.))
+                        .h(px(160.))
+                        .rounded(px(8.)),
+                    )
+                    .child(
+                        v_flex()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(p.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .h(px(20.))
+                                    .text_size(px(ts::SMALL))
+                                    .text_color(theme::text_2())
+                                    .child(role),
+                            ),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        let alike: Vec<_> = d
+            .similar
+            .iter()
+            .enumerate()
+            .map(|(k, i)| {
+                self.card(("alike", k), i, Shape::Poster, cx)
+                    .into_any_element()
+            })
+            .collect();
+        v_flex()
+            .when(!actors.is_empty(), |v| {
+                v.child(self.row("cast", "Cast", &d.rows[0], actors, cx))
+            })
+            .when(!alike.is_empty(), |v| {
+                v.child(self.row("like-this", "More like this", &d.rows[1], alike, cx))
+            })
+    }
+
+    fn home(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        let mut page = v_flex()
+            .id("home-page")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scrolls[0])
+            .pb_6();
+        let ready = self.rows.iter().all(|r| r.ready().is_some());
+        let empty = ready
+            && self
+                .rows
+                .iter()
+                .all(|r| r.ready().is_some_and(|l| l.is_empty()));
+        if let Some(Load::Bad(e)) = self.rows.iter().find(|r| matches!(r, Load::Bad(_))) {
+            page = page.child(self.trouble(*e, cx));
+        }
+        if empty {
+            return page.child(
+                v_flex()
+                    .p_6()
+                    .gap_2()
+                    .child(ui::title("Nothing here yet"))
+                    .child(div().text_color(theme::text_2()).child(
+                        "This account sees no films or shows. The owner of the server can add a library or give access.",
+                    )),
+            );
+        }
+        let tall = f32::from(window.viewport_size().height);
+        let hero = v_flex()
+            .h(px((tall * 0.44).clamp(230., 460.)))
+            .px_6()
+            .pb_6()
+            .justify_end()
+            .flex_shrink_0();
+        page = page.child(match self.chosen() {
+            None => hero,
+            Some(i) => {
+                let sub = match i.kind {
+                    Kind::Episode => format!("{}  {}", i.code(), i.name),
+                    _ => facts(&i),
+                };
+                let (a, b) = (i.clone(), i.clone());
+                let started = i.progress().is_some();
+                hero.child(ui::title(i.title().to_owned()).max_w(px(720.)).truncate())
+                    .child(
+                        div()
+                            .mt_1()
+                            .h(px(20.))
+                            .text_color(theme::text_2())
+                            .truncate()
+                            .child(sub),
+                    )
+                    // Always two lines high, so the buttons stay in place.
+                    .child(
+                        div()
+                            .mt_2()
+                            .h(px(44.))
+                            .max_w(px(620.))
+                            .overflow_hidden()
+                            .line_height(px(22.))
+                            .line_clamp(2)
+                            .text_ellipsis()
+                            .child(plain(i.overview.as_deref().unwrap_or(""))),
+                    )
+                    .child(
+                        h_flex()
+                            .mt_4()
+                            .gap_2()
+                            .child(match i.kind {
+                                Kind::Series | Kind::Season => ui::primary("hero-go", cx)
+                                    .label("Open")
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        this.open(a.clone(), w, cx)
+                                    })),
+                                _ => ui::primary("hero-go", cx)
+                                    .icon(ui::icon("play"))
+                                    .label(if started { "Resume" } else { "Play" })
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        this.play(a.clone(), None, w, cx)
+                                    })),
+                            })
+                            .when(matches!(i.kind, Kind::Movie | Kind::Episode), |d| {
+                                d.child(
+                                    ui::quiet("hero-more", cx)
+                                        .label(if i.kind == Kind::Movie {
+                                            "About the film"
+                                        } else {
+                                            "All episodes"
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_details(b.clone(), cx)
+                                        })),
+                                )
+                            }),
+                    )
+            }
+        });
+        for (n, (row, title, id)) in ROWS.into_iter().enumerate() {
+            let shape = match row {
+                Row::Resume | Row::Next => Shape::Still,
+                _ => Shape::Poster,
+            };
+            let cards: Vec<AnyElement> = match &self.rows[n] {
+                Load::Ready(l) if l.is_empty() => continue,
+                Load::Bad(_) => continue,
+                Load::Ready(l) => l
+                    .iter()
+                    .enumerate()
+                    .map(|(k, i)| self.card((id, k), i, shape, cx).into_any_element())
+                    .collect(),
+                Load::Wait => (0..8).map(|_| ghost(shape).into_any_element()).collect(),
+            };
+            page = page.child(self.row(id, title, &self.slides[n], cards, cx));
+        }
+        page
+    }
+
+    fn grid(
+        &self,
+        id: &'static str,
+        list: &List,
+        n: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let l = match list {
+            Load::Bad(e) => return self.trouble(*e, cx).into_any_element(),
+            Load::Wait => {
+                return h_flex()
+                    .p_6()
+                    .gap_4()
+                    .flex_wrap()
+                    .overflow_hidden()
+                    .children((0..18).map(|_| ghost(Shape::Poster)))
+                    .into_any_element()
+            }
+            Load::Ready(l) if l.is_empty() => {
+                let words = "This account sees nothing here.";
+                return div()
+                    .p_6()
+                    .text_color(theme::text_2())
+                    .child(words)
+                    .into_any_element();
+            }
+            Load::Ready(l) => self.sifted[n]
+                .clone()
+                .unwrap_or_else(|| Arc::new(self.sifts[n].apply(l))),
+        };
+        let tools = self.grid_tools(n, l.len(), cx);
+        if l.is_empty() {
+            return v_flex()
+                .child(tools)
+                .child(
+                    v_flex()
+                        .p_6()
+                        .gap_4()
+                        .items_start()
+                        .child(
+                            div()
+                                .text_color(theme::text_2())
+                                .child("Nothing here fits these filters."),
+                        )
+                        .child(ui::primary("clear", cx).label("Show everything").on_click(
+                            cx.listener(move |this, _, _, cx| this.sift(n, Sift::default(), cx)),
+                        )),
+                )
+                .into_any_element();
+        }
+        // As many as fit; what is left over goes between them.
+        let room = f32::from(window.viewport_size().width) - 48.;
+        let across = (((room + 16.) / (POSTER.0 + 16.)) as usize).max(1);
+        let list = uniform_list(
+            id,
+            l.len().div_ceil(across),
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                range
+                    .map(|r| {
+                        let from = r * across;
+                        let some = &l[from..(from + across).min(l.len())];
+                        h_flex()
+                            .w_full()
+                            .px_6()
+                            .pt_4()
+                            .h(px(POSTER.1 + 72.))
+                            .items_start()
+                            .gap_4()
+                            .children(
+                                some.iter()
+                                    .enumerate()
+                                    .map(|(k, i)| this.card((id, from + k), i, Shape::Poster, cx)),
+                            )
+                    })
+                    .collect()
+            }),
+        )
+        .size_full();
+        let handle = &self.grids[n];
+        v_flex()
+            .size_full()
+            .child(tools)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(list.track_scroll(handle))
+                    .vertical_scrollbar(handle),
+            )
+            .into_any_element()
+    }
+
+    fn sift(&mut self, n: usize, s: Sift, cx: &mut Context<Self>) {
+        self.sifts[n] = s;
+        self.sifted[n] = None;
+        self.grids[n].scroll_to_item(0, ScrollStrategy::Top);
+        self.turn += 1;
+        cx.notify();
+    }
+
+    /// Sorting and filters above a grid, and how many are left.
+    fn grid_tools(&self, n: usize, left: usize, cx: &mut Context<Self>) -> Div {
+        let now = &self.sifts[n];
+        let list = if n == 0 { &self.films } else { &self.shows };
+        let mut genres: Vec<String> = list.ready().map_or(vec![], |l| {
+            l.iter().flat_map(|i| i.genres.clone()).collect()
+        });
+        genres.sort();
+        genres.dedup();
+        let what = match (n, left) {
+            (0, 1) => "film",
+            (0, _) => "films",
+            (_, 1) => "show",
+            _ => "shows",
+        };
+        let menu = |id: &'static str,
+                    icon: &str,
+                    words: String,
+                    choices: Vec<(SharedString, bool, Sift)>,
+                    cx: &mut Context<Self>| {
+            let this = cx.entity().downgrade();
+            tool(id, icon, words, cx).dropdown_menu(move |mut m, _, _| {
+                m = m.min_w(px(200.)).max_h(px(420.)).scrollable(true);
+                for (words, on, s) in &choices {
+                    let (this, s) = (this.clone(), s.clone());
+                    m = m.item(PopupMenuItem::new(words.clone()).checked(*on).on_click(
+                        move |_, _, cx| {
+                            let _ = this.update(cx, |this, cx| this.sift(n, s.clone(), cx));
+                        },
+                    ));
+                }
+                m
+            })
+        };
+        let orders = ORDERS
+            .iter()
+            .map(|(o, words)| {
+                let mut s = now.clone();
+                s.order = *o;
+                ((*words).into(), *o == now.order, s)
+            })
+            .collect();
+        let of_genre = std::iter::once(None)
+            .chain(genres.into_iter().map(Some))
+            .map(|g| {
+                let words = g.clone().unwrap_or("All genres".into());
+                let on = g == now.genre;
+                let mut s = now.clone();
+                s.genre = g;
+                (words.into(), on, s)
+            })
+            .collect();
+        let order = ORDERS.iter().find(|o| o.0 == now.order).unwrap().1;
+        let genre = now.genre.clone().unwrap_or("All genres".into());
+        let mut other = now.clone();
+        other.unwatched = !now.unwatched;
+        h_flex()
+            .h(px(52.))
+            .px_6()
+            .gap_2()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .flex_1()
+                    .text_color(theme::text_2())
+                    .child(format!("{left} {what}")),
+            )
+            .child(
+                match now.unwatched {
+                    true => ui::chip("unwatched", "Not watched", true, cx)
+                        .icon(ui::icon("check").size(px(16.)))
+                        .tooltip("Show watched ones too"),
+                    false => tool("unwatched", "eye-off", "Not watched".into(), cx)
+                        .tooltip("Hide what you have watched"),
+                }
+                .on_click(cx.listener(move |this, _, _, cx| this.sift(n, other.clone(), cx))),
+            )
+            .child(menu("genre", "list-filter", genre, of_genre, cx))
+            .child(menu(
+                "order",
+                "arrow-down-up",
+                format!("Sort: {order}"),
+                orders,
+                cx,
+            ))
+    }
+
+    /// Films and shows first, then episodes with their own pictures.
+    fn results(&self, list: &List, cx: &mut Context<Self>) -> AnyElement {
+        let l = match list {
+            Load::Bad(e) => return self.trouble(*e, cx).into_any_element(),
+            Load::Wait => {
+                return h_flex()
+                    .p_6()
+                    .gap_4()
+                    .overflow_hidden()
+                    .children((0..8).map(|_| ghost(Shape::Poster)))
+                    .into_any_element()
+            }
+            Load::Ready(l) => l.clone(),
+        };
+        if l.is_empty() {
+            return div()
+                .p_6()
+                .text_color(theme::text_2())
+                .child("Nothing fits these words.")
+                .into_any_element();
+        }
+        let mut page = v_flex()
+            .id("results")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scrolls[1])
+            .pb_6();
+        for (title, episodes, shape) in [
+            ("Films and shows", false, Shape::Poster),
+            ("Episodes", true, Shape::Still),
+        ] {
+            let some: Vec<_> = l
+                .iter()
+                .filter(|i| (i.kind == Kind::Episode) == episodes)
+                .map(|i| {
+                    let id = SharedString::from(format!("found-{}", i.id));
+                    self.card(id, i, shape, cx)
+                })
+                .collect();
+            if !some.is_empty() {
+                page = page.child(section(title)).child(
+                    h_flex()
+                        .px_6()
+                        .gap_4()
+                        .items_start()
+                        .flex_wrap()
+                        .children(some),
+                );
+            }
+        }
+        div()
+            .size_full()
+            .child(page)
+            .vertical_scrollbar(&self.scrolls[1])
+            .into_any_element()
+    }
+
+    fn detail(&self, id: &str, window: &Window, cx: &mut Context<Self>) -> Div {
+        let d = &self.details[id];
+        let i = &d.item;
+        let show = i.kind == Kind::Series;
+        let wide = f32::from(window.viewport_size().width);
+        let left = if show {
+            (wide * 0.34).clamp(260., 460.)
+        } else {
+            620.
+        };
+        let next = d.to_play();
+        let (a, b, c) = (i.clone(), i.clone(), next.clone());
+        let label = match &next {
+            None => String::new(),
+            Some(n) => {
+                let verb = if n.progress().is_some() {
+                    "Resume"
+                } else {
+                    "Play"
+                };
+                format!("{verb} {}", n.code()).trim().to_owned()
+            }
+        };
+        let started = next
+            .as_ref()
+            .and_then(|n| n.progress().map(|_| n.position()));
+        let tall = f32::from(window.viewport_size().height);
+        let poster = |w: f32, cx: &mut Context<Self>| {
+            ui::art(&self.pictures, i.picture(Shape::Poster), cx)
+                .w(px(w))
+                .h(px(w * 1.5))
+                .flex_shrink_0()
+                .rounded(px(12.))
+        };
+        let about = v_flex()
+            .when(show, |v| {
+                // The text column of a show. A film scrolls as one page.
+                v.w(px(left)).h_full().px_6().py_6()
+            })
+            .when(!show, |v| v.flex_1().min_w_0().max_w(px(760.)))
+            .when(show && tall > 700., |v| {
+                v.child(poster(show_poster(tall, left - 48.), cx).mb_5())
+            })
+            .child(ui::title(i.name.clone()))
+            .child(
+                div()
+                    .mt_2()
+                    .min_h(px(20.))
+                    .text_color(theme::text_2())
+                    .child(facts(i)),
+            )
+            // One main action, where it goes on, then the small ones.
+            .child(
+                v_flex()
+                    .mt_5()
+                    .w_full()
+                    .max_w(px(340.))
+                    .min_h(px(48.))
+                    .when_some(c, |d, n| {
+                        d.child(
+                            ui::primary("play", cx)
+                                .w_full()
+                                .h(px(48.))
+                                .rounded(gpui_kit::component::button::ButtonRounded::Size(px(24.)))
+                                .icon(ui::icon("play"))
+                                .label(label)
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.play(n.clone(), None, w, cx)
+                                })),
+                        )
+                    })
+                    .when_some(started, |d, at| {
+                        let n = next.as_ref().unwrap();
+                        d.child(
+                            div()
+                                .mt_2()
+                                .text_center()
+                                .text_color(theme::text_2())
+                                .child(format!(
+                                    "Stopped at {}, {} left",
+                                    ui::clock(at),
+                                    ui::length(n.seconds() - at)
+                                )),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .mt_3()
+                            .gap_2()
+                            .child(
+                                ui::round(
+                                    "like",
+                                    if i.liked() {
+                                        "bookmark-check"
+                                    } else {
+                                        "bookmark-plus"
+                                    },
+                                    if i.liked() {
+                                        "On the watchlist. Take it off"
+                                    } else {
+                                        "Put it on the watchlist"
+                                    },
+                                    cx,
+                                )
+                                .bg(theme::glass())
+                                .on_click(cx.listener(move |this, _, _, cx| this.like(&a, cx))),
+                            )
+                            .child(
+                                ui::round(
+                                    "played",
+                                    if i.user_data.played {
+                                        "circle-check"
+                                    } else {
+                                        "eye"
+                                    },
+                                    match (i.user_data.played, show) {
+                                        (true, _) => "Watched. Mark as not watched",
+                                        (false, true) => "Mark every episode as watched",
+                                        (false, false) => "Mark as watched",
+                                    },
+                                    cx,
+                                )
+                                .bg(theme::glass())
+                                .on_click(cx.listener(move |this, _, _, cx| this.mark(&b, cx))),
+                            )
+                            .child(div().flex_1())
+                            .when_some(next.clone().filter(|_| started.is_some()), |d, n| {
+                                d.child(
+                                    ui::quiet("start-over", cx)
+                                        .bg(rgba(0xffffff00))
+                                        .h(px(40.))
+                                        .icon(ui::icon("rotate-ccw"))
+                                        .label("From the start")
+                                        .on_click(cx.listener(move |this, _, w, cx| {
+                                            this.play(n.clone(), Some(0.), w, cx)
+                                        })),
+                                )
+                            }),
+                    ),
+            )
+            .when(!show, |v| {
+                v.child(
+                    div()
+                        .mt_3()
+                        .min_h(px(20.))
+                        .text_color(theme::text_2())
+                        .child(i.quality()),
+                )
+            })
+            .when_some(i.overview.clone(), |d, o| {
+                d.child(
+                    div()
+                        .mt_5()
+                        .text_size(px(15.))
+                        .line_height(px(24.))
+                        .child(plain(&o)),
+                )
+            });
+        if show {
+            return h_flex()
+                .size_full()
+                .items_start()
+                .child(
+                    div()
+                        .id("about")
+                        .h_full()
+                        .flex_shrink_0()
+                        .overflow_y_scroll()
+                        .child(about.h_auto()),
+                )
+                .child(self.episodes(id, d, cx));
+        }
+        let narrow = wide < 900.;
+        let page = v_flex()
+            .id("film")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scrolls[2])
+            .pb_6()
+            .child(
+                h_flex()
+                    .p_6()
+                    .gap_8()
+                    .items_start()
+                    .flex_shrink_0()
+                    .child(poster(if narrow { 180. } else { 280. }, cx))
+                    .child(about),
+            )
+            .child(self.below(d, cx));
+        div()
+            .size_full()
+            .child(page)
+            .vertical_scrollbar(&self.scrolls[2])
+    }
+
+    fn episodes(&self, id: &str, d: &Detail, cx: &mut Context<Self>) -> Div {
+        let page = v_flex().flex_1().min_w_0().h_full().pt_4().pr_4();
+        let all = match &d.episodes {
+            Load::Bad(e) => return page.child(self.trouble(*e, cx)),
+            Load::Wait => {
+                return page.child(v_flex().pt(px(48.)).children((0..6).map(|_| {
+                    h_flex().h(px(EPISODE)).px_3().child(
+                        div()
+                            .w(px(160.))
+                            .h(px(90.))
+                            .rounded(px(8.))
+                            .bg(theme::glass()),
+                    )
+                })))
+            }
+            Load::Ready(l) => l,
+        };
+        let shown = d.shown();
+        let mut seasons: Vec<(Option<i64>, String, bool)> = vec![];
+        for e in all.iter() {
+            match seasons.last_mut() {
+                Some(s) if s.0 == e.season => s.2 &= e.user_data.played,
+                _ => {
+                    let name = match e.season {
+                        Some(0) => "Specials".into(),
+                        Some(n) => format!("Season {n}"),
+                        None => e.season_name.clone().unwrap_or_else(|| "Other".into()),
+                    };
+                    seasons.push((e.season, name, e.user_data.played));
+                }
+            }
+        }
+        let next = d.to_play().map(|n| n.id);
+        let show = id.to_owned();
+        let place = seasons.iter().position(|s| s.0 == d.season).unwrap_or(0);
+        let (first, last) = (place == 0, place + 1 >= seasons.len());
+        let many = seasons.len() > 1;
+        let step = |by: i64| {
+            let (to, show) = (
+                seasons
+                    .get((place as i64 + by).max(0) as usize)
+                    .map(|s| s.0),
+                id.to_owned(),
+            );
+            cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                if let Some(s) = to {
+                    this.show_season(&show, s, cx);
+                }
+            })
+        };
+        let (earlier, later) = (step(-1), step(1));
+        let season = d.this_season();
+        let goal = d.goal.clone();
+        let count = match shown.len() {
+            1 => "1 episode".into(),
+            n => format!("{n} episodes"),
+        };
+        page.child(
+            h_flex()
+                .flex_shrink_0()
+                .pb_2()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .id("seasons")
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_x_scroll()
+                        .track_scroll(&d.strip)
+                        .gap_1()
+                        .children(seasons.iter().cloned().map(|(s, name, seen)| {
+                            let show = show.clone();
+                            ui::chip(
+                                SharedString::from(format!("season-{s:?}")),
+                                name.clone(),
+                                s == d.season,
+                                cx,
+                            )
+                            .when(seen, |b| {
+                                b.icon(ui::icon("check").size(px(14.)))
+                                    .tooltip(format!("{name}, all watched"))
+                            })
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.show_season(&show, s, cx)),
+                            )
+                        })),
+                )
+                .when(many, |d| {
+                    d.child(
+                        ui::round("season-before", "chevron-left", "Season before", cx)
+                            .disabled(first)
+                            .on_click(earlier),
+                    )
+                    .child(
+                        ui::round("season-after", "chevron-right", "Season after", cx)
+                            .disabled(last)
+                            .on_click(later),
+                    )
+                }),
+        )
+        .child(
+            h_flex()
+                .h(px(44.))
+                .px_3()
+                .gap_2()
+                .flex_shrink_0()
+                .child(match &self.goto_error {
+                    Some(e) => ui::line("triangle-alert", theme::bad(), e.clone()).flex_1(),
+                    None => div()
+                        .flex_1()
+                        .text_size(px(ts::SMALL))
+                        .text_color(theme::text_2())
+                        .child(count),
+                })
+                .when(all.len() > 12, |d| {
+                    d.child(
+                        div().w(px(160.)).child(
+                            Styled::h(Input::new(&self.goto), px(36.))
+                                .aria_label("Go to episode, like 512 or s2 e4")
+                                .cleanable(true),
+                        ),
+                    )
+                })
+                .when_some(season, |d, s| {
+                    let (a, b) = (s.clone(), s.clone());
+                    d.child(
+                        ui::round(
+                            "season-like",
+                            if s.liked() {
+                                "bookmark-check"
+                            } else {
+                                "bookmark-plus"
+                            },
+                            if s.liked() {
+                                "Take this season off the watchlist"
+                            } else {
+                                "Put this season on the watchlist"
+                            },
+                            cx,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| this.like(&a, cx))),
+                    )
+                    .child(
+                        ui::round(
+                            "season-seen",
+                            if s.user_data.played {
+                                "circle-check"
+                            } else {
+                                "circle"
+                            },
+                            if s.user_data.played {
+                                "Mark the whole season as not watched"
+                            } else {
+                                "Mark the whole season as watched"
+                            },
+                            cx,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| this.mark(&b, cx))),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .pb_2()
+                .child(
+                    uniform_list(
+                        "episodes",
+                        shown.len(),
+                        cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                            range
+                                .filter_map(|k| shown.get(k))
+                                .map(|e| {
+                                    this.episode(
+                                        e,
+                                        next.as_ref() == Some(&e.id),
+                                        goal.as_ref() == Some(&e.id),
+                                        cx,
+                                    )
+                                })
+                                .collect()
+                        }),
+                    )
+                    .track_scroll(&d.list)
+                    .size_full(),
+                )
+                .vertical_scrollbar(&d.list)
+                .with_animation(
+                    SharedString::from(format!("season-{id}-{:?}", d.season)),
+                    motion::arrive(QUICK),
+                    |d, t| d.opacity(t),
+                ),
+        )
+    }
+
+    fn show_season(&mut self, show: &str, season: Option<i64>, cx: &mut Context<Self>) {
+        if let Some(d) = self.details.get_mut(show) {
+            d.season = season;
+            d.goal = None;
+            d.find_place = true;
+            d.settle();
+            cx.notify();
+        }
+    }
+
+    /// Jumps to the episode typed in the box: "512", or "s2 e4".
+    fn go_to(&mut self, cx: &mut Context<Self>) {
+        let words = self.goto.read(cx).value().trim().to_owned();
+        self.goto_error = None;
+        cx.notify();
+        let Page::Item(id) = &self.page else { return };
+        let Some(d) = self.details.get_mut(id) else {
+            return;
+        };
+        d.goal = None;
+        if words.is_empty() {
+            return;
+        }
+        let l = d.episodes.ready().cloned().unwrap_or_default();
+        match find_episode(&l, &words) {
+            Some(e) => {
+                d.season = e.season;
+                d.goal = Some(e.id.clone());
+                let place = d.shown().iter().position(|s| s.id == e.id);
+                d.list
+                    .scroll_to_item(place.unwrap_or(0), ScrollStrategy::Center);
+                d.show_chip();
+            }
+            None => self.goto_error = Some("No such episode. Try 512, or s2 e4.".into()),
+        }
+    }
+
+    fn episode(&self, e: &Item, next: bool, goal: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let (a, b, c) = (e.clone(), e.clone(), e.clone());
+        let id = |s: &str| SharedString::from(format!("{s}-{}", e.id));
+        let number = e.number.map(|n| format!("{n}. ")).unwrap_or_default();
+        let mut facts = vec![];
+        if next {
+            facts.push("Next to watch".to_owned());
+        }
+        if e.seconds() > 0. {
+            facts.push(match e.progress() {
+                Some(_) => format!("{} left", ui::length(e.seconds() - e.position())),
+                None => ui::length(e.seconds()),
+            });
+        }
+        if e.user_data.played {
+            facts.push("Watched".into());
+        }
+        h_flex()
+            .id(id("ep"))
+            .w_full()
+            .h(px(EPISODE - 4.))
+            .mb(px(4.))
+            .px_3()
+            .gap_4()
+            .rounded(px(12.))
+            .cursor_pointer()
+            .tab_index(0)
+            .when(next, |d| d.bg(theme::glass()))
+            .border_2()
+            .border_color(if goal {
+                theme::text()
+            } else {
+                rgba(0xffffff00)
+            })
+            .hover(|s| s.bg(theme::glass_hover()))
+            .focus_visible(|s| s.bg(theme::glass_hover()))
+            .aria_label(format!("Play {number}{}", e.name))
+            .child(
+                ui::art(&self.pictures, e.picture(Shape::Still), cx)
+                    .w(px(160.))
+                    .h(px(90.))
+                    .rounded(px(8.))
+                    .flex_shrink_0()
+                    .when_some(e.progress(), |d, p| d.child(ui::progress(p))),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("{number}{}", e.name)),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(ts::SMALL))
+                            .text_color(theme::text_2())
+                            .child(facts.join("  ·  ")),
+                    )
+                    .when_some(e.overview.as_ref(), |d, o| {
+                        d.child(
+                            div()
+                                .mt_1()
+                                .h(px(40.))
+                                .overflow_hidden()
+                                .text_size(px(ts::SMALL))
+                                .text_color(theme::text_2())
+                                .line_clamp(2)
+                                .text_ellipsis()
+                                .child(plain(o)),
+                        )
+                    }),
+            )
+            .child(
+                ui::round(
+                    id("like"),
+                    if e.liked() {
+                        "bookmark-check"
+                    } else {
+                        "bookmark-plus"
+                    },
+                    if e.liked() {
+                        "Take it off the watchlist"
+                    } else {
+                        "Put it on the watchlist"
+                    },
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.like(&a, cx);
+                })),
+            )
+            .child(
+                ui::round(
+                    id("seen"),
+                    if e.user_data.played {
+                        "circle-check"
+                    } else {
+                        "circle"
+                    },
+                    if e.user_data.played {
+                        "Mark as not watched"
+                    } else {
+                        "Mark as watched"
+                    },
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.mark(&b, cx);
+                })),
+            )
+            .on_click(cx.listener(move |this, _, w, cx| this.play(c.clone(), None, w, cx)))
+    }
+
+    fn account(&self, cx: &mut Context<Self>) -> Div {
+        let s = &self.session;
+        v_flex()
+            .p_6()
+            .max_w(px(560.))
+            .child(ui::title(s.user.name.clone()))
+            .child(div().mt_2().text_color(theme::text_2()).child(format!(
+                "Signed in to {}, Jellyfin {}, {}",
+                s.server.name, s.server.version, s.server.url
+            )))
+            .child(
+                div().mt_4().text_color(theme::text_2()).child(
+                    "Nothing from your library is saved on this computer. Only the sign-in is.",
+                ),
+            )
+            .child(
+                h_flex().mt_6().child(
+                    ui::quiet("sign-out", cx)
+                        .icon(ui::icon("log-out"))
+                        .label("Sign out")
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(SignOut))),
+                ),
+            )
+    }
+}
+
+impl Detail {
+    /// The episodes of the chosen season.
+    fn shown(&self) -> Arc<Vec<Item>> {
+        let Some(l) = self.episodes.ready() else {
+            return Arc::default();
+        };
+        Arc::new(
+            l.iter()
+                .filter(|e| e.season == self.season)
+                .cloned()
+                .collect(),
+        )
+    }
+
+    /// The chosen season itself. Its number says more than its id: a show in
+    /// several folders can have the same season twice.
+    fn this_season(&self) -> Option<Item> {
+        let l = self.episodes.ready()?;
+        let id = l
+            .iter()
+            .find(|e| e.season == self.season)?
+            .season_id
+            .clone();
+        let by_id = self.seasons.iter().find(|s| Some(&s.id) == id.as_ref());
+        by_id
+            .or_else(|| {
+                let n = self.season?;
+                self.seasons.iter().find(|s| s.number == Some(n))
+            })
+            .cloned()
+    }
+
+    /// The film itself, or the episode the server says is next. When all is
+    /// watched: the first one again.
+    fn to_play(&self) -> Option<Item> {
+        if self.item.kind != Kind::Series {
+            return Some(self.item.clone());
+        }
+        let l = self.episodes.ready();
+        let id = self.next.as_ref().map(|n| &n.id);
+        l.and_then(|l| {
+            l.iter()
+                .find(|e| Some(&e.id) == id)
+                .or_else(|| l.iter().find(|e| !e.user_data.played))
+                .or(l.first())
+                .cloned()
+        })
+        .or_else(|| self.next.clone())
+    }
+
+    /// Where the chosen season stands in the row of seasons.
+    fn chip(&self) -> usize {
+        let mut all: Vec<_> = self
+            .episodes
+            .ready()
+            .map_or(vec![], |l| l.iter().map(|e| e.season).collect());
+        all.dedup();
+        all.iter().position(|s| *s == self.season).unwrap_or(0)
+    }
+
+    fn show_chip(&self) {
+        self.strip.scroll_to_item(self.chip());
+    }
+
+    /// Opens the season, and the place in it, that the person is at.
+    fn settle(&mut self) {
+        let Some(l) = self.episodes.ready().cloned() else {
+            return;
+        };
+        let next = self.to_play();
+        if self.season.is_none() || !l.iter().any(|e| e.season == self.season) {
+            self.season = next.as_ref().or(l.first()).and_then(|n| n.season);
+        }
+        if self.find_place {
+            self.find_place = false;
+            self.show_chip();
+            let place = next.and_then(|n| self.shown().iter().position(|e| e.id == n.id));
+            self.list
+                .scroll_to_item(place.unwrap_or(0), ScrollStrategy::Top);
+        }
+    }
+}
+
+/// "512": the number people count by, whatever the seasons do. "s2 e4" or
+/// "2x4": season and episode.
+fn find_episode(l: &[Item], words: &str) -> Option<Item> {
+    let parts: Vec<i64> = words
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|p| !p.is_empty())
+        .map(|p| p.parse().unwrap_or(0))
+        .collect();
+    match parts[..] {
+        [season, n] => l
+            .iter()
+            .find(|e| e.season == Some(season) && e.number == Some(n)),
+        [n] => {
+            let mut plain = l.iter().filter(|e| e.season != Some(0));
+            // Some shows start again at 1 in every season, some do not.
+            let again = plain
+                .clone()
+                .any(|e| e.season > Some(1) && e.number == Some(1));
+            match again {
+                true => plain.nth(usize::try_from(n - 1).ok()?),
+                false => plain.find(|e| e.number == Some(n)),
+            }
+        }
+        _ => None,
+    }
+    .cloned()
+}
+
+fn section(words: &'static str) -> Div {
+    div()
+        .px_6()
+        .pt_4()
+        .pb_3()
+        .flex_shrink_0()
+        .text_size(px(ts::SECTION))
+        .line_height(px(24.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(words)
+}
+
+/// A small button that opens a menu.
+fn tool(id: &'static str, icon: &str, words: String, cx: &App) -> Button {
+    ui::quiet(id, cx)
+        .h(px(36.))
+        .px(px(14.))
+        .icon(ui::icon(icon).size(px(16.)))
+        .label(words)
+}
+
+/// How wide the poster of a show is: all the height its text leaves free.
+/// The text counts as four lines always, so nothing jumps when it arrives.
+fn show_poster(tall: f32, column: f32) -> f32 {
+    const BARS: f32 = 88.;
+    const TEXT: f32 = 404.;
+    ((tall - BARS - TEXT) / 1.5).clamp(180., 340.).min(column)
+}
+
+fn ghost(shape: Shape) -> Div {
+    let (w, h) = if shape == Shape::Poster {
+        POSTER
+    } else {
+        STILL
+    };
+    div()
+        .w(px(w))
+        .h(px(h + 48.))
+        .flex_shrink_0()
+        .child(div().w_full().h(px(h)).rounded(px(8.)).bg(theme::glass()))
+}
+
+fn left(i: &Item) -> String {
+    format!("{} left", ui::length(i.seconds() - i.position()))
+}
+
+fn facts(i: &Item) -> String {
+    let mut l = vec![];
+    l.extend(i.year.map(|y| y.to_string()));
+    if i.kind == Kind::Movie && i.seconds() > 0. {
+        l.push(ui::length(i.seconds()));
+    }
+    l.extend(i.official_rating.clone());
+    l.extend(i.community_rating.map(|r| format!("{r:.1} of 10")));
+    l.extend(i.genres.iter().take(3).cloned());
+    l.join("  ·  ")
+}
+
+/// Some descriptions carry bits of web page.
+fn plain(s: &str) -> String {
+    let s = s
+        .replace("<br>", "\n")
+        .replace("<br />", "\n")
+        .replace("<br/>", "\n");
+    let mut out = String::with_capacity(s.len());
+    let mut inside = false;
+    for c in s.chars() {
+        match c {
+            '<' => inside = true,
+            '>' if inside => inside = false,
+            c if !inside => out.push(c),
+            _ => {}
+        }
+    }
+    out.trim().to_owned()
+}
+
+impl Render for Browse {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some((p, _)) = &self.player {
+            return div().size_full().child(p.clone());
+        }
+        self.glide(window);
+        if self.goto_turn != self.turn {
+            self.goto_turn = self.turn;
+            self.goto_error = None;
+            self.goto.update(cx, |g, cx| g.set_value("", window, cx));
+        }
+        for (n, list) in [&self.films, &self.shows].into_iter().enumerate() {
+            if let (Load::Ready(l), None) = (list, &self.sifted[n]) {
+                self.sifted[n] = Some(Arc::new(self.sifts[n].apply(l)));
+            }
+        }
+        let backdrop = self.backdrop(cx);
+        let page = match self.page.clone() {
+            Page::Home => div()
+                .size_full()
+                .child(self.home(window, cx))
+                .vertical_scrollbar(&self.scrolls[0])
+                .into_any_element(),
+            Page::Films => self.grid("films-grid", &self.films, 0, window, cx),
+            Page::Shows => self.grid("shows-grid", &self.shows, 1, window, cx),
+            Page::Search => match &self.found {
+                Some(l) => self.results(l, cx),
+                None => div()
+                    .p_6()
+                    .text_color(theme::text_2())
+                    .child("Type a film, show or episode name.")
+                    .into_any_element(),
+            },
+            Page::Item(id) => self.detail(&id, window, cx).into_any_element(),
+            Page::Account => self.account(cx).into_any_element(),
+        };
+        div()
+            .size_full()
+            .relative()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key))
+            .children(backdrop)
+            .child(
+                v_flex()
+                    .size_full()
+                    .relative()
+                    .child(self.head(cx))
+                    .when_some(self.note.clone(), |d, n| {
+                        d.child(ui::line("triangle-alert", theme::bad(), n).px_6().pb_2())
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .relative()
+                            .child(page)
+                            .with_animation(
+                                ("page", self.turn),
+                                motion::arrive(motion::PAGE),
+                                |d, t| d.opacity(t).top(px(12. * (1. - t))),
+                            ),
+                    ),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{find_episode, Item, Order, Sift};
+
+    fn film(name: &str, year: i64, played: bool, genre: &str) -> Item {
+        let i = json!({"Name": name, "ProductionYear": year, "Genres": [genre],
+            "UserData": {"Played": played}});
+        serde_json::from_value(i).unwrap()
+    }
+
+    #[test]
+    fn sorts_and_filters() {
+        let l = [
+            film("A", 1999, true, "Drama"),
+            film("B", 2020, false, "Action"),
+            film("C", 2005, false, "Drama"),
+        ];
+        let names = |s: Sift| {
+            let l = s.apply(&l);
+            l.into_iter().map(|i| i.name).collect::<String>()
+        };
+        assert_eq!(names(Sift::default()), "ABC");
+        let year = Order::Year;
+        assert_eq!(
+            names(Sift {
+                order: year,
+                ..Default::default()
+            }),
+            "BCA"
+        );
+        let drama = Sift {
+            genre: Some("Drama".into()),
+            unwatched: true,
+            ..Default::default()
+        };
+        assert_eq!(names(drama), "C");
+    }
+
+    #[test]
+    fn finds_an_episode_by_what_people_type() {
+        let e = |season: i64, number: i64| -> Item {
+            let i = json!({"ParentIndexNumber": season, "IndexNumber": number});
+            serde_json::from_value(i).unwrap()
+        };
+        let again = [e(1, 1), e(1, 2), e(2, 1), e(2, 2), e(0, 1)];
+        let on = [e(1, 1), e(1, 2), e(2, 3), e(2, 4), e(0, 1)];
+        let find = |l: &[Item], w: &str| find_episode(l, w).map(|e| e.code());
+        assert_eq!(find(&again, "3").as_deref(), Some("S2 E1"));
+        assert_eq!(find(&on, "3").as_deref(), Some("S2 E3"));
+        assert_eq!(find(&again, "s2 e2").as_deref(), Some("S2 E2"));
+        assert_eq!(find(&again, "2x2").as_deref(), Some("S2 E2"));
+        for wrong in ["0", "99", "abc", "1 2 3"] {
+            assert_eq!(find(&again, wrong), None, "{wrong}");
+        }
+    }
+}

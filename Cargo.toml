@@ -1,0 +1,45 @@
+[package]
+name = "kinocta"
+version = "0.1.0"
+edition = "2021"
+description = "A fast Jellyfin app for Windows"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+gpui-kit = "=0.10.0"
+# Blocking HTTP, always called away from the interface thread.
+ureq = { version = "3.6", default-features = false, features = ["rustls", "platform-verifier", "json", "gzip"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The sign-in token lives in the system's own password store.
+keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service"] }
+directories = "5"
+if-addrs = "0.13"
+async-channel = "2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+smallvec = "1"
+libloading = "0.8"
+raw-window-handle = "0.6"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(windows)'.build-dependencies]
+# Icon and version inside the exe.
+embed-resource = "3"
+
+[dev-dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.12", features = ["test-support"] }
+tempfile = "3"
+# gpui test-support needs proptest; 1.12 wants an unreleased rand_xorshift.
+proptest = "=1.9.0"
+
+# GPUI is slow unoptimised: optimise it, keep our own code quick to rebuild.
+[profile.dev.package."*"]
+opt-level = 2
+
+# Two changed lines, so that controls can float over the video. See vendor/README.md.
+[patch.crates-io]
+gpui-pre-windows = { path = "vendor/gpui-pre-windows" }

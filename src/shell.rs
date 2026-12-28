@@ -1,0 +1,263 @@
+//! The window frame: title bar on top, one screen below it.
+
+use std::net::SocketAddr;
+
+use gpui_kit::component::{h_flex, v_flex, TitleBar};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+
+use crate::api::{Client, Error};
+use crate::browse::{Browse, SignOut};
+use crate::connect::{Connect, SignedIn};
+use crate::session::{Session, Store};
+use crate::theme::{self, size as ts};
+use crate::ui;
+
+enum Screen {
+    Connect {
+        view: Entity<Connect>,
+        _signed_in: Subscription,
+    },
+    Home(Box<Home>),
+}
+
+struct Home {
+    session: Session,
+    client: Client,
+    kept: bool,
+    link: Link,
+    view: Entity<Browse>,
+    _out: Subscription,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Link {
+    Checking,
+    Good,
+    Bad(Error),
+}
+
+pub struct Shell {
+    store: Store,
+    ask: Option<SocketAddr>,
+    screen: Screen,
+    work: Task<()>,
+}
+
+impl Shell {
+    /// `ask`: where to search for servers, `None` to not search.
+    pub fn new(
+        store: Store,
+        ask: Option<SocketAddr>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self {
+            screen: connect_screen(&store, ask, window, cx),
+            store,
+            ask,
+            work: Task::ready(()),
+        };
+        if let Some((session, client)) = this.store.load() {
+            this.screen = home_screen(session, client, true, Link::Checking, window, cx);
+            this.check(window, cx);
+        }
+        this
+    }
+
+    /// The page is already on screen; this only finds out if the server
+    /// still knows us.
+    fn check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Screen::Home(home) = &mut self.screen else {
+            return;
+        };
+        home.link = Link::Checking;
+        cx.notify();
+        let client = home.client.clone();
+        self.work = cx.spawn_in(window, async move |this, cx| {
+            let r = cx
+                .background_executor()
+                .spawn(async move { client.me() })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Screen::Home(home) = &mut this.screen else {
+                    return;
+                };
+                match r {
+                    Err(Error::Denied) => {
+                        let server = home.session.server.clone();
+                        this.store.forget();
+                        this.screen = connect_screen(&this.store, this.ask, window, cx);
+                        if let Screen::Connect { view, .. } = &this.screen {
+                            view.update(cx, |v, cx| {
+                                v.sign_in_again(
+                                    server,
+                                    "The server has signed this computer out.",
+                                    cx,
+                                )
+                            });
+                        }
+                    }
+                    Err(e) => home.link = Link::Bad(e),
+                    Ok(_) => home.link = Link::Good,
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    pub(crate) fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Screen::Home(home) = &self.screen {
+            let client = home.client.clone();
+            // Gone from this computer at once; the server hears it when it can.
+            self.store.forget();
+            cx.background_executor()
+                .spawn(async move { client.sign_out() })
+                .detach();
+        }
+        self.work = Task::ready(());
+        self.screen = connect_screen(&self.store, self.ask, window, cx);
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn browse(&self) -> Entity<Browse> {
+        match &self.screen {
+            Screen::Home(h) => h.view.clone(),
+            _ => panic!("not signed in"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connect(&self) -> Entity<Connect> {
+        match &self.screen {
+            Screen::Connect { view, .. } => view.clone(),
+            _ => panic!("signed in"),
+        }
+    }
+
+    /// The screen in words, for the journey tests.
+    #[cfg(test)]
+    pub(crate) fn describe(&self, cx: &App) -> String {
+        match &self.screen {
+            Screen::Connect { view, .. } => view.read(cx).describe(),
+            Screen::Home(h) => format!(
+                "home of {} on {}, {}",
+                h.session.user.name,
+                h.session.server.name,
+                match h.link {
+                    Link::Checking => "checking",
+                    Link::Good => "connected",
+                    Link::Bad(_) => "in trouble",
+                }
+            ),
+        }
+    }
+
+    /// Trouble with the server or the sign-in, one line above the page.
+    fn strip(&self, home: &Home, cx: &mut Context<Self>) -> Option<Div> {
+        let name = &home.session.server.name;
+        let words = match home.link {
+            Link::Bad(Error::NoAnswer) => {
+                format!("{name} is not answering. You are still signed in.")
+            }
+            Link::Bad(e) => crate::connect::explain(e, name),
+            _ if !home.kept => {
+                "This computer could not save the sign-in. You will need a new code the next time."
+                    .into()
+            }
+            _ => return None,
+        };
+        Some(
+            h_flex()
+                .px_6()
+                .py_2()
+                .gap_4()
+                .flex_shrink_0()
+                .bg(theme::canvas_top())
+                .child(ui::line("wifi-off", theme::bad(), words).flex_1())
+                .when(matches!(home.link, Link::Bad(_)), |d| {
+                    d.child(
+                        ui::quiet("retry", cx)
+                            .h(px(36.))
+                            .label("Try again")
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                if let Screen::Home(h) = &this.screen {
+                                    h.view.update(cx, |v, cx| v.load_home(cx));
+                                }
+                                this.check(w, cx)
+                            })),
+                    )
+                }),
+        )
+    }
+}
+
+fn home_screen(
+    session: Session,
+    client: Client,
+    kept: bool,
+    link: Link,
+    window: &mut Window,
+    cx: &mut Context<Shell>,
+) -> Screen {
+    let view = cx.new(|cx| Browse::new(session.clone(), client.clone(), window, cx));
+    let out = cx.subscribe_in(&view, window, |this, _, _: &SignOut, w, cx| {
+        this.sign_out(w, cx)
+    });
+    Screen::Home(Box::new(Home {
+        session,
+        client,
+        kept,
+        link,
+        view,
+        _out: out,
+    }))
+}
+
+fn connect_screen(
+    store: &Store,
+    ask: Option<SocketAddr>,
+    window: &mut Window,
+    cx: &mut Context<Shell>,
+) -> Screen {
+    let view = cx.new(|cx| Connect::new(store.clone(), ask, window, cx));
+    let signed_in = cx.subscribe_in(&view, window, |this, _, e: &SignedIn, window, cx| {
+        let (s, c) = (e.session.clone(), e.client.clone());
+        this.screen = home_screen(s, c, e.kept, Link::Good, window, cx);
+        cx.notify();
+    });
+    Screen::Connect {
+        view,
+        _signed_in: signed_in,
+    }
+}
+
+impl Render for Shell {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (screen, strip, bare) = match &self.screen {
+            Screen::Connect { view, .. } => (view.clone().into_any_element(), None, false),
+            Screen::Home(home) => (
+                home.view.clone().into_any_element(),
+                self.strip(home, cx),
+                home.view.read(cx).immersive(),
+            ),
+        };
+        v_flex()
+            .size_full()
+            // The player leaves the window open for the video under it.
+            .when(!bare, |d| {
+                d.bg(linear_gradient(
+                    180.,
+                    linear_color_stop(theme::canvas_top(), 0.),
+                    linear_color_stop(theme::canvas(), 0.6),
+                ))
+            })
+            .text_color(theme::text())
+            .text_size(px(ts::BODY))
+            .line_height(px(20.))
+            .when(!bare, |d| d.child(TitleBar::new().child(crate::APP_NAME)))
+            .children(strip.filter(|_| !bare))
+            .child(div().flex_1().min_h_0().w_full().child(screen))
+    }
+}
