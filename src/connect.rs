@@ -12,6 +12,7 @@ use gpui_kit::*;
 
 use crate::api::{self, Client, Error, QuickConnect, Server};
 use crate::discover::{self, Found};
+use crate::motion;
 use crate::session::{Session, Store};
 use crate::theme::{self, size as ts};
 use crate::ui;
@@ -461,7 +462,7 @@ impl Connect {
                     .mt_6()
                     .mb_2()
                     .text_color(theme::text_2())
-                    .child("Found on your network"),
+                    .child("On your network"),
             )
             .child(around)
             .child(
@@ -499,6 +500,26 @@ impl Connect {
                         .clone()
                         .map(|e| ui::line("triangle-alert", theme::bad(), e)),
                 ),
+            )
+            .child(
+                h_flex()
+                    .mt_2()
+                    .gap_3()
+                    .text_color(theme::text_2())
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            "No server yet? Jellyfin is free and runs on your own computer.",
+                        ),
+                    )
+                    .child(
+                        ui::quiet("jellyfin", cx)
+                            .h(px(36.))
+                            .px(px(14.))
+                            .flex_shrink_0()
+                            .icon(ui::icon("external-link"))
+                            .label("Get Jellyfin")
+                            .on_click(|_, _, cx| cx.open_url("https://jellyfin.org/downloads")),
+                    ),
             )
     }
 
@@ -571,7 +592,12 @@ impl Connect {
                     )
                     .child(ui::quiet("code", cx).label("Use a code instead").on_click(
                         cx.listener(move |this, _, _, cx| this.ask_code(server.clone(), false, cx)),
-                    )),
+                    ))
+                    .child(
+                        ui::quiet("other", cx)
+                            .label("Other server")
+                            .on_click(cx.listener(|this, _, w, cx| this.other_server(w, cx))),
+                    ),
             )
             .child(
                 div()
@@ -742,14 +768,93 @@ pub fn explain(e: Error, place: &str) -> String {
     }
 }
 
+// The brush strokes of the logo, without the dark tile behind them.
+const LINE: &str = include_str!("../assets/icon/line.svg");
+const BOWL: &str = include_str!("../assets/icon/bowl.svg");
+
+/// The two strokes, one after the other when the page opens.
+fn mark(tall: f32) -> Div {
+    let wide = tall * 176. / 184.;
+    let one = |line: bool| {
+        div().absolute().top_0().left_0().child(ui::drawing(
+            if line { LINE } else { BOWL },
+            wide,
+            tall,
+        ))
+    };
+    div()
+        .relative()
+        .flex_shrink_0()
+        .w(px(wide))
+        .h(px(tall))
+        .child(one(true).with_animation(
+            "line",
+            motion::arrive(Duration::from_millis(600)),
+            move |d, t| d.left(px((t - 1.) * wide * 0.25)).opacity(t),
+        ))
+        .child(one(false).with_animation(
+            "bowl",
+            motion::arrive(Duration::from_millis(1000)),
+            move |d, t| {
+                // Waits for the line.
+                let t = ((t - 0.4) / 0.6).max(0.);
+                d.top(px((1. - t) * tall * 0.12)).opacity(t)
+            },
+        ))
+}
+
+const PROMISE: &str = "Browse and play films and shows from your own Jellyfin server.";
+
+/// Who is asking: the logo, the name and what the app does.
+fn welcome(wide: bool) -> Div {
+    let name = |big: f32| {
+        div()
+            .text_size(px(big))
+            .line_height(px(big * 1.2))
+            .font_weight(FontWeight::BOLD)
+            .child(crate::APP_NAME)
+    };
+    let promise = div().text_color(theme::text_2()).child(PROMISE);
+    match wide {
+        true => v_flex()
+            .flex_1()
+            .min_w_0()
+            .items_start()
+            .child(mark(160.))
+            .child(name(56.).mt_6())
+            .child(
+                promise
+                    .mt_2()
+                    .max_w(px(320.))
+                    .text_size(px(ts::SECTION))
+                    .line_height(px(28.)),
+            ),
+        false => h_flex().w_full().gap_4().child(mark(64.)).child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(name(ts::TITLE))
+                .child(promise),
+        ),
+    }
+}
+
 impl Render for Connect {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = match &self.step {
-            Step::Address => self.address_step(cx),
-            Step::Code(code) => self.code_step(code, cx),
-            Step::Typed(t) => self.typed_step(t, cx),
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (step, content) = match &self.step {
+            Step::Address => ("address-step", self.address_step(cx)),
+            Step::Code(code) => ("code-step", self.code_step(code, cx)),
+            Step::Typed(t) => ("typed-step", self.typed_step(t, cx)),
         };
-        // Fixed at the top, not centred: a longer message must not move it.
+        let content =
+            content
+                .max_w(px(480.))
+                .with_animation(step, motion::arrive(motion::PAGE), |d, t| d.opacity(t));
+        let size = window.viewport_size();
+        let wide = size.width >= px(1000.);
+        // From the height of the window, not of the content: a longer message
+        // must not move the page.
+        let top = ((size.height - px(480.)) / 2.).clamp(px(32.), px(240.));
         div()
             .id("connect-page")
             .size_full()
@@ -758,10 +863,24 @@ impl Render for Connect {
                 v_flex()
                     .w_full()
                     .items_center()
-                    .pt(px(96.))
+                    .pt(top)
                     .pb_8()
-                    .px_6()
-                    .child(content.max_w(px(480.))),
+                    .px_8()
+                    .child(match wide {
+                        true => h_flex()
+                            .w_full()
+                            .max_w(px(1000.))
+                            .items_start()
+                            .gap(px(80.))
+                            .child(welcome(true))
+                            .child(div().w(px(480.)).flex_shrink_0().child(content)),
+                        false => v_flex()
+                            .w_full()
+                            .max_w(px(480.))
+                            .gap_8()
+                            .child(welcome(false))
+                            .child(content),
+                    }),
             )
     }
 }

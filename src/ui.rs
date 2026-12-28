@@ -1,5 +1,8 @@
 //! The few shared pieces every screen is made of.
 
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
+
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants};
@@ -60,6 +63,28 @@ pub fn line(icon_name: &str, color: Rgba, words: impl Into<SharedString>) -> Div
         .text_color(color)
         .child(div().pt(px(2.)).child(icon(icon_name).size(px(16.))))
         .child(div().flex_1().min_w_0().child(words.into()))
+}
+
+/// A drawing in its own colours. It is made at the size it is shown at: a
+/// bigger one made smaller has rough edges.
+pub fn drawing(svg: &'static str, wide: f32, tall: f32) -> Img {
+    type Made = Mutex<HashMap<(usize, u32, u32), Arc<Image>>>;
+    static MADE: LazyLock<Made> = LazyLock::new(Mutex::default);
+    let key = (svg.as_ptr() as usize, wide.to_bits(), tall.to_bits());
+    let picture = MADE
+        .lock()
+        .unwrap()
+        .entry(key)
+        .or_insert_with(|| {
+            let sized = svg.replacen(
+                "<svg",
+                &format!("<svg width=\"{wide}\" height=\"{tall}\""),
+                1,
+            );
+            Arc::new(Image::from_bytes(ImageFormat::Svg, sized.into_bytes()))
+        })
+        .clone();
+    img(picture).w(px(wide)).h(px(tall)).flex_shrink_0()
 }
 
 pub fn title(words: impl Into<SharedString>) -> Div {

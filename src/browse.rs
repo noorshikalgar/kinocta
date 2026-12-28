@@ -2,7 +2,7 @@
 //! show, and the way into the player.
 
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::component::button::Button;
@@ -2407,7 +2407,11 @@ impl Browse {
             .gap_4()
             .border_t_1()
             .border_color(theme::glass())
-            .child(img(logo()).size(px(56.)).flex_shrink_0())
+            .child(ui::drawing(
+                include_str!("../assets/icon/icon.svg"),
+                56.,
+                56.,
+            ))
             .child(
                 v_flex()
                     .flex_1()
@@ -2457,15 +2461,6 @@ impl Browse {
         .detach();
         cx.notify();
     }
-}
-
-/// The app's own icon, in its colours.
-fn logo() -> Arc<Image> {
-    static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
-        let svg = include_bytes!("../assets/icon/icon.svg").to_vec();
-        Arc::new(Image::from_bytes(ImageFormat::Svg, svg))
-    });
-    LOGO.clone()
 }
 
 impl Detail {

@@ -159,7 +159,7 @@ class Handler(BaseHTTPRequestHandler):
         if p.startswith("/Videos/"): return self.file(HERE / "film.mkv")
         if p == "/System/Info/Public": return self.send({"ServerName": "Living room", "Version": "10.11.0", "Id": "demo", "StartupWizardCompleted": True})
         if p == "/QuickConnect/Enabled": return self.send(True)
-        if p.startswith("/QuickConnect/"): return self.send({"Authenticated": p.endswith("Connect"), "Secret": "x", "Code": "482917"})
+        if p.startswith("/QuickConnect/"): return self.send({"Authenticated": p.endswith("Connect") and os.environ.get("CODE") != "wait", "Secret": "x", "Code": "482917"})
         if p.startswith("/Users/Authenticate"): return self.send({"AccessToken": "demo", "User": me})
         if p == "/Users/Me": return self.send(me)
         if p.startswith("/DisplayPreferences/"):
