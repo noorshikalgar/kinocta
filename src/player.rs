@@ -808,7 +808,13 @@ impl Player {
             .opacity(b)
             .bg(shade(180., 0xd9))
             .when(!window.is_fullscreen(), |d| {
-                d.child(TitleBar::new().child(crate::APP_NAME))
+                // Without this a click on the bar, or on its buttons, would
+                // also be a click on the film under it.
+                d.child(
+                    div()
+                        .occlude()
+                        .child(TitleBar::new().child(crate::APP_NAME)),
+                )
             })
             .child(
                 h_flex()
