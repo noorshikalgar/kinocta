@@ -23,7 +23,7 @@ Kinocta plays films and shows from your own [Jellyfin](https://jellyfin.org) ser
 ## Why Rust
 
 - **Starts fast.** The window is open about 0.3 seconds after the click.
-- **Native.** A compiled program, with no browser inside. The setup file is 17 MB, video engine included.
+- **Native.** A compiled program, with no browser inside. The setup file is 41 MB, video engine included.
 - **Smooth.** The graphics card draws the interface, and only the rows on screen are drawn, so long lists scroll well.
 
 ## Features

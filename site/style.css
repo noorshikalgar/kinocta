@@ -51,7 +51,7 @@ nav a { padding: 8px 12px; text-decoration: none; color: var(--soft); }
 .keys div { display: grid; grid-template-columns: 96px 1fr; gap: 16px; align-items: center; padding: 10px 0; border-bottom: 1px solid #d3cfc4; }
 .keys dd { margin: 0; }
 .keys-h { margin-top: 64px; }
-.all { display: grid; grid-template-columns: repeat(4, 1fr); gap: 40px; margin-top: 48px; }
+.all { display: grid; grid-template-columns: repeat(5, 1fr); gap: 32px; margin-top: 48px; }
 .all ul { list-style: none; padding: 0; margin-top: 12px; }
 .all li { padding: 6px 0; line-height: 1.45; }
 kbd { font: 600 .9375rem/1 "Segoe UI", system-ui, sans-serif; display: inline-block; border: 1px solid #868b95; border-bottom-width: 3px; border-radius: 6px; padding: 5px 9px; }
