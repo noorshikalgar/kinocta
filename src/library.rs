@@ -1,6 +1,8 @@
 //! Films, shows and episodes, as the server tells them. Nothing here is kept
 //! on disk. Calls block, like everything in `api`.
 
+use std::collections::HashMap;
+
 use serde::Deserialize;
 use serde_json::json;
 
@@ -60,6 +62,65 @@ pub struct Item {
     media_sources: Vec<Source>,
     #[serde(deserialize_with = "or_default")]
     pub people: Vec<Person>,
+    /// Small pictures of the film: file id, then their width.
+    #[serde(deserialize_with = "or_default")]
+    trickplay: HashMap<String, HashMap<String, Strip>>,
+}
+
+/// Small pictures of a film at even steps, many together on each sheet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Strip {
+    pub width: u32,
+    pub height: u32,
+    tile_width: u32,
+    tile_height: u32,
+    thumbnail_count: u32,
+    /// In milliseconds.
+    interval: u32,
+}
+
+impl Strip {
+    fn sound(&self) -> bool {
+        let all = [
+            self.width,
+            self.height,
+            self.tile_width,
+            self.tile_height,
+            self.thumbnail_count,
+            self.interval,
+        ];
+        all.iter().all(|n| *n > 0)
+    }
+
+    /// Where the picture for this second is: sheet, column, row.
+    pub fn at(&self, seconds: f64) -> (u32, u32, u32) {
+        let n = (seconds.max(0.) * 1000. / self.interval as f64) as u32;
+        let n = n.min(self.thumbnail_count - 1);
+        let on_sheet = n % (self.tile_width * self.tile_height);
+        (
+            n / (self.tile_width * self.tile_height),
+            on_sheet % self.tile_width,
+            on_sheet / self.tile_width,
+        )
+    }
+}
+
+impl Item {
+    /// The pictures for one file: big enough to see, and no bigger.
+    fn strip(&self, source: &str) -> Option<Strip> {
+        let plain = |s: &str| s.replace('-', "").to_lowercase();
+        let (_, sizes) = self
+            .trickplay
+            .iter()
+            .find(|(k, _)| plain(k) == plain(source))?;
+        let good = || sizes.values().filter(|s| s.sound());
+        good()
+            .filter(|s| s.width >= 300)
+            .min_by_key(|s| s.width)
+            .or_else(|| good().max_by_key(|s| s.width))
+            .copied()
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -299,6 +360,8 @@ pub struct Playable {
     pub source: String,
     /// Address, name, language.
     pub subtitles: Vec<(String, String, String)>,
+    /// Pictures for the seek bar, if the server has made them.
+    pub strip: Option<Strip>,
 }
 
 /// "language|title" of a track, or "no" for none. `None`: never chosen.
@@ -414,8 +477,9 @@ impl Library {
 
     pub fn playable(&self, id: &str) -> Result<Playable> {
         let item = self.item(id)?;
-        let source = item.media_sources.into_iter().next().unwrap_or_default();
+        let source = item.media_sources.first().cloned().unwrap_or_default();
         let sid = source.id.unwrap_or_else(|| id.to_owned());
+        let strip = item.strip(&sid);
         let base = &self.client.url;
         let subtitles = source
             .media_streams
@@ -441,6 +505,7 @@ impl Library {
             url: format!("{base}/Videos/{id}/stream?static=true&mediaSourceId={sid}"),
             source: sid,
             subtitles,
+            strip,
         })
     }
 
@@ -507,6 +572,15 @@ impl Library {
             .collect()
     }
 
+    /// One sheet of small pictures.
+    pub fn sheet(&self, id: &str, source: &str, width: u32, sheet: u32) -> Result<Vec<u8>> {
+        self.client.bytes(&format!(
+            "/Videos/{}/Trickplay/{width}/{sheet}.jpg?mediaSourceId={}",
+            escape(id),
+            escape(source)
+        ))
+    }
+
     /// Keeps the place on the server. `what`: "", "/Progress" or "/Stopped".
     pub fn report(&self, what: &str, id: &str, source: &str, at: f64, paused: bool) -> Result<()> {
         self.client.tell(
@@ -520,5 +594,39 @@ impl Library {
                 "PlayMethod": "DirectPlay",
             }),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Item;
+
+    #[test]
+    fn finds_the_small_picture_for_a_second() {
+        let size = |w: u32| serde_json::json!({"Width": w, "Height": w * 9 / 16, "TileWidth": 10, "TileHeight": 10, "ThumbnailCount": 250, "Interval": 10_000});
+        let i: Item = serde_json::from_value(serde_json::json!({
+            "Id": "a", "Trickplay": {"0f-AB": {"160": size(160), "320": size(320), "640": size(640)}}
+        }))
+        .unwrap();
+        let s = i.strip("0fab").unwrap();
+        assert_eq!(s.width, 320);
+        assert_eq!(s.at(0.), (0, 0, 0));
+        assert_eq!(s.at(9.9), (0, 0, 0));
+        assert_eq!(s.at(125.), (0, 2, 1));
+        assert_eq!(s.at(1_000.), (1, 0, 0));
+        assert_eq!(s.at(99_999.), (2, 9, 4), "past the last one");
+        assert_eq!(i.strip("other"), None);
+
+        // Servers before 10.9 say nothing, and some say null.
+        for old in [
+            serde_json::json!({}),
+            serde_json::json!({"Trickplay": null}),
+        ] {
+            let i: Item = serde_json::from_value(old).unwrap();
+            assert_eq!(i.strip("0fab"), None);
+        }
+        let broken = serde_json::json!({"Trickplay": {"x": {"320": {"Width": 320}}}});
+        let i: Item = serde_json::from_value(broken).unwrap();
+        assert_eq!(i.strip("x"), None, "no division by nothing");
     }
 }

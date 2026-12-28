@@ -149,12 +149,20 @@ impl Drop for Pictures {
     }
 }
 
-fn decode(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+/// A picture as GPUI wants it: blue first.
+pub fn unpack(bytes: &[u8]) -> Option<image::RgbaImage> {
     let mut rgba = image::load_from_memory(bytes).ok()?.into_rgba8();
-    // GPUI wants blue first.
     for p in rgba.pixels_mut() {
         p.0.swap(0, 2);
     }
-    let frames: smallvec::SmallVec<[image::Frame; 1]> = smallvec![image::Frame::new(rgba)];
-    Some(Arc::new(RenderImage::new(frames)))
+    Some(rgba)
+}
+
+pub fn ready(picture: image::RgbaImage) -> Arc<RenderImage> {
+    let frames: smallvec::SmallVec<[image::Frame; 1]> = smallvec![image::Frame::new(picture)];
+    Arc::new(RenderImage::new(frames))
+}
+
+fn decode(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    unpack(bytes).map(ready)
 }

@@ -6,7 +6,7 @@ pictures. Listens on this computer only and signs everybody in.
 
 `<folder>/film.mkv`, if it is there, is what every film and episode plays.
 """
-import json, pathlib, re, sys, threading, urllib.parse
+import io, json, os, pathlib, re, sys, threading, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE, PORT = pathlib.Path(sys.argv[1]), int(sys.argv[2])
@@ -78,11 +78,25 @@ def by_id(id):
     return next((i for i in everything() if i["Id"] == id), None)
 def full(i):
     i = dict(i)
+    if i["Type"] in ("Movie", "Episode"): i["Trickplay"] = {i["Id"]: {"320": {"Width": 320, "Height": 180, "TileWidth": 10, "TileHeight": 10, "ThumbnailCount": i["RunTimeTicks"] // (10 * 10_000_000), "Interval": 10000}}}
     lang = lambda k, n, l, t, c: {"Type": k, "Index": n, "Language": l, "DisplayTitle": t, "Codec": c}
     i["People"] = [{"Id": f"p{n}", "Name": a, "Role": r, "Type": "Actor", "PrimaryImageTag": "1"} for n, (a, r) in enumerate(CAST)]
     i["MediaSources"] = [{"Id": i["Id"], "MediaStreams": [{"Type": "Video", "Index": 0, "Codec": "hevc", "Width": 1920, "VideoRange": "SDR"}, lang("Audio", 1, "eng", "English", "eac3"), lang("Audio", 2, "deu", "German", "aac"), lang("Audio", 3, "jpn", "Japanese", "aac"),
                           lang("Subtitle", 4, "eng", "English", "subrip"), lang("Subtitle", 5, "deu", "German", "subrip"), lang("Subtitle", 6, "spa", "Spanish", "subrip")]}]
     return i
+
+SHEETS = {}
+def sheet(n):
+    """100 small pictures, ten seconds apart. LABELS=1 writes the time on each."""
+    from PIL import Image, ImageDraw
+    if n not in SHEETS:
+        big = Image.new("RGB", (3200, 1800)); draw = ImageDraw.Draw(big)
+        for k in range(100):
+            i, x, y = n * 100 + k, k % 10 * 320, k // 10 * 180
+            big.paste(Image.open(HERE / f"still-{i // 6 * 5 % 12}.jpg").resize((320, 180)), (x, y))
+            if os.environ.get("LABELS"): draw.text((x + 12, y + 12), f"{i // 360}:{i // 6 % 60:02}:{i % 6 * 10:02}", fill="white", stroke_fill="black", stroke_width=3, font_size=44)
+        out = io.BytesIO(); big.save(out, "JPEG", quality=85); SHEETS[n] = out.getvalue()
+    return SHEETS[n]
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -115,6 +129,7 @@ class Handler(BaseHTTPRequestHandler):
             elif id.startswith("e-") and kind == "Primary": _, a, se, e = id.split("-"); name = f"still-{(int(se) * 5 + int(e)) % 12}"
             else: name = f"{key}-{'poster' if kind == 'Primary' else 'wide'}"
             return self.send((HERE / f"{name}.jpg").read_bytes(), "image/jpeg")
+        if m := re.match(r"/Videos/[^/]+/Trickplay/320/(\d+)\.jpg", p): return self.send(sheet(int(m[1])), "image/jpeg")
         if p.startswith("/Videos/"): return self.file(HERE / "film.mkv")
         if p == "/System/Info/Public": return self.send({"ServerName": "Living room", "Version": "10.11.0", "Id": "demo", "StartupWizardCompleted": True})
         if p == "/QuickConnect/Enabled": return self.send(True)

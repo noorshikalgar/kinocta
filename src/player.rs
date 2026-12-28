@@ -12,10 +12,10 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::api::{Error, Result};
-use crate::library::{Choice, Item, Library, Playable, Shape};
+use crate::library::{Choice, Item, Library, Playable, Shape, Strip};
 use crate::motion::{Motion, QUICK};
 use crate::mpv::{pane, Event, Mpv, Rect, Track};
-use crate::pictures::Pictures;
+use crate::pictures::{self, Pictures};
 use crate::theme::{self, size as ts};
 use crate::ui;
 
@@ -33,6 +33,10 @@ const REPORT: Duration = Duration::from_secs(10);
 /// The next episode is offered this long before the end, when the server
 /// does not know where the credits start.
 const NEARLY: f64 = 45.;
+/// How wide the picture above the seek bar is.
+const PEEK: f32 = 256.;
+/// Sheets of small pictures kept. One is about 20 MB once it is unpacked.
+const SHEETS: usize = 3;
 
 #[derive(Clone, PartialEq)]
 enum State {
@@ -97,6 +101,17 @@ pub struct Player {
     seek: Entity<SliderState>,
     volume: Entity<SliderState>,
     dragged: Option<Instant>,
+    /// The part of the film under the mouse on the seek bar.
+    peek: Option<f32>,
+    on_seek: bool,
+    seek_place: Rc<Cell<Bounds<Pixels>>>,
+    strip: Option<Strip>,
+    /// Sheets of small pictures, the oldest first. `None` did not come.
+    sheets: Vec<(u32, Option<image::RgbaImage>)>,
+    /// The one small picture on screen, cut out of its sheet. Whole sheets
+    /// are too big to draw.
+    frame: Option<((u32, u32, u32), Arc<RenderImage>)>,
+    asked: Option<(u32, Task<()>)>,
     /// Subtitle files beside the film, waiting for it to load.
     subtitles: Vec<(String, String, String)>,
     shown: bool,
@@ -179,6 +194,8 @@ impl Player {
                 };
                 this.dragged = Some(Instant::now());
                 this.position = this.length * part as f64;
+                let held = matches!(e, SliderEvent::Change(_)) || this.on_seek;
+                this.peek_at(held.then_some(part), cx);
                 this.run(&["seek", &format!("{:.4}", part * 100.), how]);
                 cx.notify();
             }),
@@ -243,6 +260,13 @@ impl Player {
             seek,
             volume,
             dragged: None,
+            peek: None,
+            on_seek: false,
+            seek_place: Rc::default(),
+            strip: None,
+            sheets: vec![],
+            frame: None,
+            asked: None,
             subtitles: vec![],
             shown: false,
             stage: Rc::default(),
@@ -294,6 +318,7 @@ impl Player {
         self.marks.clear();
         self.tracks.clear();
         self.source.clear();
+        self.forget_sheets(cx);
         self.keep_credits = false;
         self.state = State::Opening;
         self.curtain.go(1., QUICK);
@@ -353,6 +378,7 @@ impl Player {
                 e.set("slang", &slang);
                 e.open(&p.url, &self.library.client.authorization(), self.start);
                 self.source = p.source;
+                self.strip = p.strip;
                 self.subtitles = p.subtitles;
             }
             (Err(e), _) => {
@@ -429,6 +455,7 @@ impl Player {
         }
         self.stage.pane.set(None);
         self.engine = None;
+        self.forget_sheets(cx);
         pane::pointer(true);
         cx.emit(Closed(std::mem::take(&mut self.seen)));
     }
@@ -525,6 +552,85 @@ impl Player {
         if changed {
             cx.notify();
         }
+    }
+
+    fn forget_sheets(&mut self, cx: &mut Context<Self>) {
+        (self.peek, self.strip, self.asked) = (None, None, None);
+        self.sheets.clear();
+        if let Some((_, p)) = self.frame.take() {
+            cx.drop_image(p, None);
+        }
+    }
+
+    /// Cuts out the picture for the place under the mouse, if it is here.
+    fn cut_frame(&mut self, cx: &mut Context<Self>) {
+        let (Some(part), Some(s)) = (self.peek, self.strip) else {
+            return;
+        };
+        let at = s.at(part as f64 * self.length);
+        if self.frame.as_ref().is_some_and(|f| f.0 == at) {
+            return;
+        }
+        let sheet = self.sheets.iter().find(|x| x.0 == at.0);
+        let Some(sheet) = sheet.and_then(|x| x.1.as_ref()) else {
+            return;
+        };
+        let (x, y) = (at.1 * s.width, at.2 * s.height);
+        if x + s.width > sheet.width() || y + s.height > sheet.height() {
+            return;
+        }
+        let cut = image::imageops::crop_imm(sheet, x, y, s.width, s.height).to_image();
+        if let Some((_, old)) = self.frame.replace((at, pictures::ready(cut))) {
+            cx.drop_image(old, None);
+        }
+    }
+
+    /// The mouse is over this part of the film on the seek bar, or it left.
+    fn peek_at(&mut self, part: Option<f32>, cx: &mut Context<Self>) {
+        if self.peek != part {
+            self.peek = part;
+            self.ask_sheet(cx);
+            self.cut_frame(cx);
+            cx.notify();
+        }
+    }
+
+    /// Fetches the sheet under the mouse. One at a time: a fast mouse passes
+    /// many, and only the last one matters.
+    fn ask_sheet(&mut self, cx: &mut Context<Self>) {
+        let (Some(part), Some(strip), None) = (self.peek, self.strip, &self.asked) else {
+            return;
+        };
+        let (n, ..) = strip.at(part as f64 * self.length);
+        if let Some(i) = self.sheets.iter().position(|s| s.0 == n) {
+            let used = self.sheets.remove(i);
+            return self.sheets.push(used);
+        }
+        let (library, id, source) = (
+            self.library.clone(),
+            self.item().id.clone(),
+            self.source.clone(),
+        );
+        let task = cx.spawn(async move |this, cx| {
+            let sheet = cx
+                .background_executor()
+                .spawn(async move {
+                    let b = library.sheet(&id, &source, strip.width, n).ok()?;
+                    pictures::unpack(&b)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.sheets.push((n, sheet));
+                if this.sheets.len() > SHEETS {
+                    this.sheets.remove(0);
+                }
+                this.asked = None;
+                this.ask_sheet(cx);
+                this.cut_frame(cx);
+                cx.notify();
+            });
+        });
+        self.asked = Some((n, task));
     }
 
     fn wake(&mut self) {
@@ -1043,16 +1149,89 @@ impl Player {
                             .gap_2()
                             .child(time(ui::clock(self.position)))
                             .child(
-                                div().flex_1().child(
-                                    Slider::new(&self.seek)
-                                        .disabled(!playing)
-                                        .accessibility_label("Place in the film"),
-                                ),
+                                div()
+                                    .id("seek-place")
+                                    .relative()
+                                    .flex_1()
+                                    .on_hover(cx.listener(|this, on: &bool, _, cx| {
+                                        this.on_seek = *on;
+                                        if !on && this.dragged.is_none() {
+                                            this.peek_at(None, cx);
+                                        }
+                                    }))
+                                    .on_mouse_move(cx.listener(
+                                        |this, e: &MouseMoveEvent, _, cx| {
+                                            let b = this.seek_place.get();
+                                            let x = (e.position.x - b.left()) / b.size.width;
+                                            this.peek_at(Some(x.clamp(0., 1.)), cx);
+                                        },
+                                    ))
+                                    .child({
+                                        let place = self.seek_place.clone();
+                                        canvas(move |b, _, _| place.set(b), |_, _, _, _| {})
+                                            .absolute()
+                                            .size_full()
+                                    })
+                                    .child(
+                                        Slider::new(&self.seek)
+                                            .disabled(!playing)
+                                            .accessibility_label("Place in the film"),
+                                    ),
                             )
                             .child(time(format!("-{}", ui::clock(self.length - self.position)))),
                     )
                     .child(row),
             )
+    }
+
+    /// The time under the mouse on the seek bar, with its picture if the
+    /// server has one. The frame is there before the picture comes.
+    fn peek(&self, window: &Window) -> Option<Div> {
+        let part = self.peek.filter(|_| self.state == State::Playing)?;
+        let at = part as f64 * self.length;
+        let picture = self.strip.map(|s| {
+            let tall = (PEEK * s.height as f32 / s.width as f32).round();
+            let here = self.frame.as_ref().filter(|f| f.0 == s.at(at));
+            let here = here.map(|f| f.1.clone());
+            div()
+                .relative()
+                .overflow_hidden()
+                .w(px(PEEK))
+                .h(px(tall))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme::glass_hover())
+                .bg(rgb(0x16181c))
+                .when_some(here, |d, p| {
+                    d.child(img(p).size_full().object_fit(ObjectFit::Cover))
+                })
+        });
+        let wide = if picture.is_some() { PEEK } else { 72. };
+        let place = self.seek_place.get();
+        let room = f32::from(window.viewport_size().width);
+        let middle = f32::from(place.left()) + f32::from(place.size.width) * part;
+        let left = (middle - wide / 2.).clamp(16., (room - wide - 16.).max(16.));
+        Some(
+            v_flex()
+                .absolute()
+                .left(px(left))
+                .bottom(px(CONTROLS + 4.))
+                .w(px(wide))
+                .items_center()
+                .gap_2()
+                .opacity(self.bars.now())
+                .children(picture)
+                .child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(6.))
+                        .bg(rgba(0x000000cc))
+                        .text_size(px(ts::SMALL))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(ui::clock(at)),
+                ),
+        )
     }
 
     fn intro_button(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
@@ -1470,6 +1649,7 @@ impl Render for Player {
             .children(self.intro_button(cx))
             .children(self.next_card(cx))
             .children(self.popup(window, cx))
+            .when(bars, |d| d.children(self.peek(window)))
     }
 }
 
