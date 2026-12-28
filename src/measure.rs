@@ -273,3 +273,73 @@ pub fn subtitled() {
         Err(e) => println!("{e:?}"),
     }
 }
+
+/// Does the server make smaller copies, and has it seek pictures? Asks for the
+/// start of one film and stops the copy again. Reports no place in it.
+pub fn smaller() {
+    use crate::library::{Choice, Library, QUALITIES};
+    let Some((session, client)) = Store::open().load() else {
+        println!("Sign in with the app first.");
+        return;
+    };
+    let user = session.user.id;
+    let l = Library {
+        client: client.clone(),
+        user: user.clone(),
+    };
+    let films = client
+        .raw(&format!("/Items?userId={user}&includeItemTypes=Movie&recursive=true&limit=40&fields=Trickplay&sortBy=DateCreated&sortOrder=Descending"))
+        .unwrap_or_default();
+    let films: Value = serde_json::from_slice(&films).unwrap_or_default();
+    let films = films["Items"].as_array().cloned().unwrap_or_default();
+    let with = films
+        .iter()
+        .filter(|f| f["Trickplay"].as_object().is_some_and(|t| !t.is_empty()))
+        .count();
+    println!("seek pictures: {with} of the {} newest films", films.len());
+    let Some(id) = films.first().and_then(|f| f["Id"].as_str()) else {
+        return;
+    };
+    for (n, q) in QUALITIES.iter().enumerate().skip(1) {
+        let start = Instant::now();
+        let p = match l.playable(id, n, &Choice::default()) {
+            Ok(p) => p,
+            Err(e) => {
+                println!("{}: {e:?}", q.name);
+                continue;
+            }
+        };
+        let get = |url: &str| client.raw(url.strip_prefix(&client.url).unwrap_or(url));
+        let text = |url: &str| get(url).map(|b| String::from_utf8_lossy(&b).into_owned());
+        let next = |url: &str, list: &str| {
+            let line = list.lines().find(|l| !l.is_empty() && !l.starts_with('#'));
+            line.map(|l| {
+                format!(
+                    "{}/{l}",
+                    url.split('?').next().unwrap().rsplit_once('/').unwrap().0
+                )
+            })
+        };
+        let master = text(&p.url).unwrap_or_default();
+        let size = master
+            .split("RESOLUTION=")
+            .nth(1)
+            .and_then(|s| s.split([',', '\n']).next());
+        let main = next(&p.url, &master).unwrap_or_default();
+        let part = next(&main, &text(&main).unwrap_or_default()).unwrap_or_default();
+        let bytes = get(&part).map(|b| b.len());
+        let s = p.smaller.unwrap_or_default();
+        println!(
+            "{}: picture {}, first part {bytes:?} bytes after {} ms, {} sounds, {} subtitles",
+            q.name,
+            size.unwrap_or("?"),
+            start.elapsed().as_millis(),
+            s.sounds.len(),
+            p.subtitles.len()
+        );
+        let _ = client.take_back(&format!(
+            "/Videos/ActiveEncodings?deviceId={}&playSessionId={}",
+            client.device_id, s.session
+        ));
+    }
+}

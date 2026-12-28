@@ -10,6 +10,7 @@ use crate::api::{Client, Error};
 use crate::browse::{Browse, SignOut};
 use crate::connect::{Connect, SignedIn};
 use crate::session::{Session, Store};
+use crate::settings;
 use crate::theme::{self, size as ts};
 use crate::ui;
 
@@ -52,6 +53,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        settings::load(&store, cx);
         let mut this = Self {
             screen: connect_screen(&store, ask, window, cx),
             store,

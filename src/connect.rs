@@ -737,6 +737,7 @@ pub fn explain(e: Error, place: &str) -> String {
             "This server is new and not set up yet. Finish its setup in the browser first.".into()
         }
         Error::Denied | Error::Gone => format!("{place} did not accept this. Try again."),
+        Error::NoSmaller => format!("{place} does not lower the quality for this account."),
         Error::Server(n) => format!("{place} has a problem (error {n}). Try again in a moment."),
     }
 }

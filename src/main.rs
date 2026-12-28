@@ -13,11 +13,13 @@ mod journeys;
 mod library;
 #[cfg(debug_assertions)]
 mod measure;
+mod media;
 mod motion;
 mod mpv;
 mod pictures;
 mod player;
 mod session;
+mod settings;
 mod shell;
 mod theme;
 mod ui;
@@ -27,6 +29,8 @@ use gpui_kit::*;
 
 /// The name people see, in the window and in the server's list of devices.
 pub const APP_NAME: &str = "Kinocta";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const HOME: &str = "https://github.com/noorshikalgar/kinocta";
 
 fn main() {
     // The uninstaller asks for this when the person wants nothing left.
@@ -49,6 +53,10 @@ fn main() {
     #[cfg(debug_assertions)]
     if let Some(show) = std::env::args().skip_while(|a| a != "--tidy").nth(1) {
         return measure::tidy(&show);
+    }
+    #[cfg(debug_assertions)]
+    if std::env::args().any(|a| a == "--smaller") {
+        return measure::smaller();
     }
     #[cfg(debug_assertions)]
     if std::env::args().any(|a| a == "--subtitled") {

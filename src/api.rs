@@ -24,6 +24,8 @@ pub enum Error {
     Denied,
     /// The thing asked for does not exist (any more).
     Gone,
+    /// The server will not make a smaller copy of a film for this account.
+    NoSmaller,
     /// The server answered with an error of its own.
     Server(u16),
 }
@@ -72,6 +74,26 @@ struct PublicInfo {
     startup_wizard_completed: Option<bool>,
 }
 
+/// The newest version people can download, as "1.2.3". Asks GitHub, not the
+/// server, and says nothing about the person or what they watch.
+pub fn newest_version() -> Result<String> {
+    #[derive(Deserialize)]
+    struct Release {
+        tag_name: String,
+    }
+    let address = "https://api.github.com/repos/noorshikalgar/kinocta/releases/latest";
+    #[cfg(debug_assertions)]
+    let address = &std::env::var("KINOCTA_RELEASES").unwrap_or(address.into());
+    let r = agent().get(address).header("User-Agent", "Kinocta").call();
+    read::<Release>(r).map(|r| r.tag_name.trim_start_matches('v').to_owned())
+}
+
+/// Is the version `a` newer than `b`?
+pub fn newer(a: &str, b: &str) -> bool {
+    let parts = |v: &str| -> Vec<u32> { v.split('.').map(|p| p.parse().unwrap_or(0)).collect() };
+    parts(a) > parts(b)
+}
+
 fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
@@ -91,7 +113,7 @@ fn agent() -> &'static ureq::Agent {
 #[derive(Clone)]
 pub struct Client {
     pub url: String,
-    device_id: String,
+    pub device_id: String,
     token: Option<String>,
 }
 
@@ -161,6 +183,10 @@ impl Client {
     /// Tells the server something. Its answer does not matter.
     pub fn tell(&self, path: &str, body: serde_json::Value) -> Result<()> {
         self.post(path, body).map(|_| ()).map_err(why)
+    }
+
+    pub fn ask<T: DeserializeOwned>(&self, path: &str, body: serde_json::Value) -> Result<T> {
+        read(self.post(path, body))
     }
 
     pub fn take_back(&self, path: &str) -> Result<()> {
@@ -487,5 +513,11 @@ mod tests {
         assert_eq!(c.quick_connect_check("nonsense").unwrap_err(), Error::Gone);
         assert_eq!(c.me().unwrap_err(), Error::Denied);
         println!("{} {} at {}", s.name, s.version, s.url);
+    }
+
+    #[test]
+    fn knows_a_newer_version() {
+        assert!(newer("0.2.0", "0.1.9") && newer("0.10.0", "0.9.0") && newer("1.0.0", "0.10.3"));
+        assert!(!newer("0.1.0", "0.1.0") && !newer("0.1.0", "0.2.0") && !newer("what", "0.1.0"));
     }
 }

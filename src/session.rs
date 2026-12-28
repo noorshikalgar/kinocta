@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::api::{Client, Server, User};
+use crate::settings::Settings;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
@@ -78,6 +79,7 @@ impl Store {
     /// Leaves nothing of the sign-in on this computer.
     pub fn erase(&self) {
         self.forget();
+        let _ = std::fs::remove_file(self.settings_path());
         if std::fs::remove_file(self.path()).is_ok() {
             // Both only when empty: the folder, and the app's folder above it.
             let _ = std::fs::remove_dir(&self.dir);
@@ -96,6 +98,21 @@ impl Store {
         self.dir.join("session.json")
     }
 
+    fn settings_path(&self) -> PathBuf {
+        self.dir.join("settings.json")
+    }
+
+    pub fn settings(&self) -> Settings {
+        std::fs::read(self.settings_path())
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn keep_settings(&self, s: &Settings) -> std::io::Result<()> {
+        self.swap(self.settings_path(), &serde_json::to_vec_pretty(s)?)
+    }
+
     fn read(&self) -> File {
         std::fs::read(self.path())
             .ok()
@@ -104,11 +121,15 @@ impl Store {
     }
 
     fn write(&self, f: &File) -> std::io::Result<()> {
+        self.swap(self.path(), &serde_json::to_vec_pretty(f)?)
+    }
+
+    fn swap(&self, path: PathBuf, all: &[u8]) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
         // Write beside it, then swap: a crash never leaves half a file.
-        let part = self.path().with_extension("part");
-        std::fs::write(&part, serde_json::to_vec_pretty(f)?)?;
-        std::fs::rename(part, self.path())
+        let part = path.with_extension("part");
+        std::fs::write(&part, all)?;
+        std::fs::rename(part, path)
     }
 
     pub fn device_id(&self) -> String {
@@ -270,5 +291,29 @@ mod tests {
         assert_eq!(store.device_id(), id, "still the same computer");
         std::fs::write(store.path(), "{broken").unwrap();
         assert!(store.load().is_none());
+    }
+
+    #[test]
+    fn settings_survive_and_leave() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("k"));
+        assert_eq!(store.settings(), Settings::default());
+        let s = Settings {
+            quality: 2,
+            subtitle_size: 130,
+            ..Settings::default()
+        };
+        store.keep_settings(&s).unwrap();
+        assert_eq!(store.settings(), s);
+
+        // From another version, or changed by hand.
+        let odd = br#"{"quality": 99, "subtitle_size": 900, "new_thing": true}"#;
+        std::fs::write(store.settings_path(), odd).unwrap();
+        let s = store.settings().sound();
+        assert_eq!((s.quality, s.subtitle_size, s.play_next), (0, 200, true));
+
+        store.device_id();
+        store.erase();
+        assert!(!dir.path().join("k").exists());
     }
 }

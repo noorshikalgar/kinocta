@@ -14,6 +14,8 @@ pub struct State {
     pub quick_connect: bool,
     /// Requests are accepted but fail, like a server in trouble.
     pub broken: bool,
+    /// Makes no smaller copies.
+    pub no_smaller: bool,
     code: Option<(String, String, bool)>,
     token: Option<String>,
     count: u32,
@@ -42,6 +44,7 @@ impl Fake {
             set_up: true,
             quick_connect: true,
             broken: false,
+            no_smaller: false,
             code: None,
             token: None,
             count: 0,
@@ -266,7 +269,23 @@ impl State {
             }
             "/Items/long" => (200, show.to_string()),
             "/Items/f1" => (200, film(1).to_string()),
-            "/Items/f2" => (200, film(2).to_string()),
+            "/Items/f2" => {
+                let mut f = film(2);
+                let sound = |n: i64, l: &str| json!({"Type": "Audio", "Index": n, "Language": l, "DisplayTitle": l, "IsDefault": n == 1});
+                f["MediaSources"] = json!([{"Id": "f2", "MediaStreams": [sound(1, "eng"), sound(2, "jpn"),
+                    {"Type": "Subtitle", "Index": 3, "Codec": "subrip", "IsTextSubtitleStream": true, "IsDefault": true,
+                        "Language": "eng", "Title": "Full", "DisplayTitle": "Full - English"},
+                    {"Type": "Subtitle", "Index": 4, "Codec": "PGSSUB", "IsTextSubtitleStream": false}]}]);
+                (200, f.to_string())
+            }
+            "/Items/f2/PlaybackInfo" if self.no_smaller => {
+                (200, json!({"MediaSources": [{"Id": "f2"}], "PlaySessionId": "p1"}).to_string())
+            }
+            "/Items/f2/PlaybackInfo" => {
+                let b: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+                let url = format!("/videos/f2/master.m3u8?rate={}&sound={}", b["MaxStreamingBitrate"], b["AudioStreamIndex"]);
+                (200, json!({"MediaSources": [{"Id": "f2", "TranscodingUrl": url}], "PlaySessionId": "p1"}).to_string())
+            }
             _ => {
                 let id = path
                     .trim_start_matches("/UserItems/")

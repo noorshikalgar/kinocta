@@ -7,6 +7,8 @@ use std::path::PathBuf;
 /// What happened since the last look.
 #[derive(Debug, PartialEq)]
 pub enum Event {
+    /// The subtitles asked for did not come.
+    NoSubtitles(usize),
     Loaded,
     /// There is a picture now.
     Shown,
@@ -23,7 +25,12 @@ pub struct Track {
     /// Language and title, to find the same track in the next episode.
     pub key: String,
     pub on: bool,
+    /// The address, when it is not inside the file.
+    pub beside: Option<String>,
 }
+
+/// Marks the answers to `fetch_subtitles`, from this number on.
+const FETCH: u64 = 1;
 
 /// Numbers and yes/no values the player page shows.
 const WATCHED: [&str; 7] = [
@@ -183,10 +190,19 @@ impl Mpv {
 
     /// Never waits for the video engine.
     pub fn run(&self, words: &[&str]) {
+        self.run_as(0, words);
+    }
+
+    /// Fetches subtitles and shows them. `NoSubtitles(n)` comes when it fails.
+    pub fn fetch_subtitles(&self, n: usize, url: &str, name: &str, lang: &str) {
+        self.run_as(FETCH + n as u64, &["sub-add", url, "select", name, lang]);
+    }
+
+    fn run_as(&self, who: u64, words: &[&str]) {
         let own: Vec<CString> = words.iter().filter_map(|w| CString::new(*w).ok()).collect();
         let mut raw: Vec<*const c_char> = own.iter().map(|w| w.as_ptr()).collect();
         raw.push(std::ptr::null());
-        unsafe { (self.c.command)(self.h, 0, raw.as_ptr()) };
+        unsafe { (self.c.command)(self.h, who, raw.as_ptr()) };
     }
 
     pub fn set(&self, name: &str, value: &str) {
@@ -258,6 +274,7 @@ impl Mpv {
                 name,
                 key,
                 on: g("selected").as_deref() == Some("yes"),
+                beside: g("external-filename"),
             });
         }
         l
@@ -325,14 +342,17 @@ impl Mpv {
             ("Frames lost", g("frame-drop-count").unwrap_or_default()),
             (
                 "File",
-                join(vec![
-                    g("file-format").map(|f| match f.as_str() {
-                        f if f.contains("matroska") => "MKV".to_owned(),
-                        f if f.contains("mp4") => "MP4".into(),
-                        f => f.to_uppercase(),
-                    }),
-                    n("file-size").map(|s| format!("{:.1} GB", s / 1e9)),
-                ]),
+                match g("file-format").as_deref() {
+                    Some("hls") => "Smaller copy from your server".into(),
+                    _ => join(vec![
+                        g("file-format").map(|f| match f.as_str() {
+                            f if f.contains("matroska") => "MKV".to_owned(),
+                            f if f.contains("mp4") => "MP4".into(),
+                            f => f.to_uppercase(),
+                        }),
+                        n("file-size").map(|s| format!("{:.1} GB", s / 1e9)),
+                    ]),
+                },
             ),
         ];
         l.into_iter().filter(|f| !f.1.is_empty()).collect()
@@ -347,6 +367,9 @@ impl Mpv {
                 0 | 1 => return l,
                 8 => l.push(Event::Loaded),
                 21 => l.push(Event::Shown),
+                5 if e.user >= FETCH && e.error < 0 => {
+                    l.push(Event::NoSubtitles((e.user - FETCH) as usize))
+                }
                 7 if !e.data.is_null() => {
                     let end = unsafe { &*e.data.cast::<RawEnd>() };
                     match end.reason {

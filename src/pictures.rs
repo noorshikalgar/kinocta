@@ -119,6 +119,11 @@ impl Pictures {
         None
     }
 
+    /// Asks again for the pictures that did not come.
+    pub fn retry(&mut self) {
+        self.slots.retain(|_, (s, _)| !matches!(s, Slot::None(_)));
+    }
+
     fn trim(&mut self, cx: &mut App) {
         if self.slots.len() <= KEEP {
             return;

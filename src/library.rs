@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::api::{escape, Client, Result};
+use crate::api::{escape, Client, Error, Result};
 
 /// The server counts time in ten-millionths of a second.
 const TICKS: f64 = 10_000_000.;
@@ -181,6 +181,9 @@ struct Stream {
     width: Option<i64>,
     video_range: Option<String>,
     is_external: bool,
+    is_default: bool,
+    title: Option<String>,
+    is_text_subtitle_stream: bool,
 }
 
 /// `null` where a value is expected means "nothing", not a broken answer.
@@ -354,15 +357,79 @@ struct Page {
 /// Few details: enough to draw a card, quick for the server.
 const FEW: &str = "EnableImageTypes=Primary,Backdrop&ImageTypeLimit=1&EnableTotalRecordCount=false";
 
+/// Subtitles in a file of their own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Beside {
+    pub url: String,
+    pub name: String,
+    pub lang: String,
+    /// "language|title", like a track of the player.
+    pub key: String,
+    /// The ones to show when nobody chose any.
+    pub first: bool,
+}
+
 /// Where a file starts and what belongs to it.
 pub struct Playable {
     pub url: String,
     pub source: String,
-    /// Address, name, language.
-    pub subtitles: Vec<(String, String, String)>,
+    pub subtitles: Vec<Beside>,
     /// Pictures for the seek bar, if the server has made them.
     pub strip: Option<Strip>,
+    /// Set when the server makes a smaller copy while we watch.
+    pub smaller: Option<Smaller>,
 }
+
+/// A copy the server makes has one sound track. The others are only known by
+/// the server, so choosing one means asking for another copy.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Smaller {
+    /// The server's name for this copy, to say when it can stop.
+    pub session: String,
+    /// Number, name, and "language|title".
+    pub sounds: Vec<(i64, String, String)>,
+    pub sound: Option<i64>,
+    /// The file also has subtitles that are pictures. A copy cannot show them.
+    pub drawn: bool,
+}
+
+/// How good the picture is.
+pub struct Quality {
+    pub name: &'static str,
+    pub hint: &'static str,
+    wide: u32,
+    /// Bits a second, sound included.
+    rate: u32,
+}
+
+/// The first is the file as it is. The place in this list is kept in
+/// the settings: add new ones at the end.
+pub const QUALITIES: [Quality; 4] = [
+    Quality {
+        name: "Original",
+        hint: "The file as it is",
+        wide: 0,
+        rate: 0,
+    },
+    Quality {
+        name: "1080p",
+        hint: "8 Mbit/s",
+        wide: 1920,
+        rate: 8_000_000,
+    },
+    Quality {
+        name: "720p",
+        hint: "4 Mbit/s",
+        wide: 1280,
+        rate: 4_000_000,
+    },
+    Quality {
+        name: "480p",
+        hint: "1.5 Mbit/s",
+        wide: 854,
+        rate: 1_500_000,
+    },
+];
 
 /// "language|title" of a track, or "no" for none. `None`: never chosen.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -475,38 +542,155 @@ impl Library {
         }
     }
 
-    pub fn playable(&self, id: &str) -> Result<Playable> {
+    /// `quality` is a place in `QUALITIES`.
+    pub fn playable(&self, id: &str, quality: usize, want: &Choice) -> Result<Playable> {
         let item = self.item(id)?;
         let source = item.media_sources.first().cloned().unwrap_or_default();
-        let sid = source.id.unwrap_or_else(|| id.to_owned());
+        let sid = source.id.clone().unwrap_or_else(|| id.to_owned());
         let strip = item.strip(&sid);
         let base = &self.client.url;
+        let quality = QUALITIES.get(quality).filter(|q| q.rate > 0);
+        let smaller = match quality {
+            Some(q) => Some(self.smaller(id, &sid, &source, q, want)?),
+            None => None,
+        };
         let subtitles = source
             .media_streams
             .iter()
-            .filter(|s| s.is_external && s.kind.as_deref() == Some("Subtitle"))
+            .filter(|s| s.kind.as_deref() == Some("Subtitle"))
+            // A smaller copy comes without the subtitles inside the file.
+            .filter(|s| s.is_external || (smaller.is_some() && s.is_text_subtitle_stream))
             .map(|s| {
                 let ext = match s.codec.as_deref() {
                     Some("ass" | "ssa") => "ass",
                     Some("webvtt" | "vtt") => "vtt",
                     _ => "srt",
                 };
-                (
-                    format!(
+                let lang = s.language.clone().unwrap_or_default();
+                let name = s.display_title.clone().unwrap_or_default();
+                // The same key as the track has when it plays from the file.
+                let title = match s.is_external {
+                    true => name.as_str(),
+                    false => s.title.as_deref().unwrap_or(""),
+                };
+                Beside {
+                    url: format!(
                         "{base}/Videos/{id}/{sid}/Subtitles/{}/0/Stream.{ext}",
                         s.index
                     ),
-                    s.display_title.clone().unwrap_or_default(),
-                    s.language.clone().unwrap_or_default(),
-                )
+                    key: format!("{lang}|{title}"),
+                    first: s.is_default,
+                    name,
+                    lang,
+                }
             })
             .collect();
         Ok(Playable {
-            url: format!("{base}/Videos/{id}/stream?static=true&mediaSourceId={sid}"),
+            url: match &smaller {
+                Some((url, _)) => format!("{base}{url}"),
+                None => format!("{base}/Videos/{id}/stream?static=true&mediaSourceId={sid}"),
+            },
             source: sid,
             subtitles,
             strip,
+            smaller: smaller.map(|s| s.1),
         })
+    }
+
+    /// Asks the server for a smaller copy, and gives its address.
+    fn smaller(
+        &self,
+        id: &str,
+        sid: &str,
+        source: &Source,
+        q: &Quality,
+        want: &Choice,
+    ) -> Result<(String, Smaller)> {
+        #[derive(Default, Deserialize)]
+        #[serde(rename_all = "PascalCase", default)]
+        struct Copy {
+            transcoding_url: Option<String>,
+        }
+        #[derive(Default, Deserialize)]
+        #[serde(rename_all = "PascalCase", default)]
+        struct Answer {
+            #[serde(deserialize_with = "or_default")]
+            media_sources: Vec<Copy>,
+            play_session_id: Option<String>,
+        }
+        let sounds: Vec<_> = source
+            .media_streams
+            .iter()
+            .filter(|s| s.kind.as_deref() == Some("Audio"))
+            .map(|s| {
+                let lang = s.language.clone().unwrap_or_default();
+                let name = s.display_title.clone();
+                (
+                    s.index,
+                    name.unwrap_or_else(|| format!("Track {}", s.index)),
+                    format!("{lang}|{}", s.title.as_deref().unwrap_or("")),
+                    s.is_default,
+                )
+            })
+            .collect();
+        let lang = |k: &str| k.split('|').next().unwrap_or("").to_owned();
+        let sound = want
+            .audio
+            .as_ref()
+            .and_then(|w| {
+                let same = || sounds.iter().filter(|s| lang(&s.2) == lang(w));
+                sounds.iter().find(|s| s.2 == *w).or(same().next())
+            })
+            .or(sounds.iter().find(|s| s.3))
+            .or(sounds.first())
+            .map(|s| s.0);
+        let mut body = json!({
+            "UserId": self.user,
+            "MediaSourceId": sid,
+            "MaxStreamingBitrate": q.rate,
+            "SubtitleStreamIndex": -1,
+            "EnableDirectPlay": false,
+            "EnableDirectStream": false,
+            "EnableTranscoding": true,
+            "AllowVideoStreamCopy": false,
+            "DeviceProfile": {
+                "MaxStreamingBitrate": q.rate,
+                "DirectPlayProfiles": [],
+                "TranscodingProfiles": [{
+                    "Type": "Video", "Context": "Streaming", "Protocol": "hls", "Container": "ts",
+                    "VideoCodec": "h264", "AudioCodec": "aac", "MaxAudioChannels": "2",
+                }],
+                "CodecProfiles": [{
+                    "Type": "Video",
+                    "Conditions": [{
+                        "Condition": "LessThanEqual", "Property": "Width",
+                        "Value": q.wide.to_string(), "IsRequired": false,
+                    }],
+                }],
+                "SubtitleProfiles": [],
+            },
+        });
+        if let Some(n) = sound {
+            body["AudioStreamIndex"] = json!(n);
+        }
+        let path = format!("/Items/{}/PlaybackInfo?userId={}", escape(id), self.user);
+        let a: Answer = self.client.ask(&path, body)?;
+        let url = a.media_sources.into_iter().find_map(|c| c.transcoding_url);
+        // The address belongs to our server, whatever the answer says.
+        let url = url.filter(|u| u.starts_with('/')).ok_or(Error::NoSmaller)?;
+        Ok((
+            url,
+            Smaller {
+                session: a.play_session_id.unwrap_or_default(),
+                sounds: sounds.into_iter().map(|s| (s.0, s.1, s.2)).collect(),
+                sound,
+                drawn: source.media_streams.iter().any(|s| {
+                    s.kind.as_deref() == Some("Subtitle")
+                        && !s.is_external
+                        && !s.is_text_subtitle_stream
+                }),
+            },
+        ))
     }
 
     /// The sound and subtitles last chosen for a show or film. The server keeps
@@ -582,7 +766,17 @@ impl Library {
     }
 
     /// Keeps the place on the server. `what`: "", "/Progress" or "/Stopped".
-    pub fn report(&self, what: &str, id: &str, source: &str, at: f64, paused: bool) -> Result<()> {
+    /// `copy` is the session of a smaller copy: the server stops making it
+    /// when it hears that we stopped.
+    pub fn report(
+        &self,
+        what: &str,
+        id: &str,
+        source: &str,
+        copy: Option<&str>,
+        at: f64,
+        paused: bool,
+    ) -> Result<()> {
         self.client.tell(
             &format!("/Sessions/Playing{what}"),
             json!({
@@ -591,7 +785,8 @@ impl Library {
                 "PositionTicks": (at * TICKS) as i64,
                 "IsPaused": paused,
                 "CanSeek": true,
-                "PlayMethod": "DirectPlay",
+                "PlayMethod": if copy.is_some() { "Transcode" } else { "DirectPlay" },
+                "PlaySessionId": copy,
             }),
         )
     }

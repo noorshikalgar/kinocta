@@ -2,30 +2,34 @@
 //! show, and the way into the player.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, Disableable};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use crate::api::{Client, Error, Result};
-use crate::library::{Item, Kind, Library, Shape};
+use crate::api::{newer, newest_version, Client, Error, Result};
+use crate::library::{Item, Kind, Library, Shape, QUALITIES};
 use crate::motion::{self, Motion, QUICK, TRAVEL};
 use crate::pictures::Pictures;
 use crate::player::{Closed, Player};
 use crate::session::Session;
+use crate::settings::{self, Settings};
 use crate::theme::{self, size as ts};
-use crate::ui;
+use crate::{ui, APP_NAME, HOME, VERSION};
 
 /// Passing the mouse over a card does nothing; resting on it does.
 const DWELL: Duration = Duration::from_millis(280);
 const TYPING: Duration = Duration::from_millis(250);
+/// How long the refresh button says that all is new.
+const FRESH: Duration = Duration::from_millis(1500);
 const POSTER: (f32, f32) = (150., 225.);
 const STILL: (f32, f32) = (256., 144.);
 const EPISODE: f32 = 116.;
@@ -58,6 +62,24 @@ impl<T> Load<T> {
     }
 }
 
+/// Is there a newer version of the app?
+#[derive(Clone, PartialEq)]
+enum Update {
+    Unknown,
+    Busy,
+    Newest,
+    Ready(String),
+    Failed,
+}
+
+/// What the refresh button shows.
+#[derive(Clone, Copy, PartialEq)]
+enum Refresh {
+    Rest,
+    Busy,
+    Done,
+}
+
 #[derive(Clone, PartialEq)]
 enum Page {
     Home,
@@ -66,7 +88,7 @@ enum Page {
     Search,
     /// One film or show, by id.
     Item(String),
-    Account,
+    Settings,
 }
 
 /// The rows of Home, in order.
@@ -159,8 +181,9 @@ pub struct Browse {
     back: Vec<Page>,
     rows: [List; 5],
     slides: [ScrollHandle; 5],
-    /// How far Home, the search and the text of an item are scrolled.
-    scrolls: [ScrollHandle; 3],
+    /// How far Home, the search, the text of an item and the settings are
+    /// scrolled.
+    scrolls: [ScrollHandle; 4],
     films: List,
     shows: List,
     grids: [UniformListScrollHandle; 2],
@@ -182,6 +205,12 @@ pub struct Browse {
     behind: (Option<String>, Option<String>),
     dwell: Task<()>,
     note: Option<SharedString>,
+    refresh: Refresh,
+    update: Update,
+    /// Questions the server has not answered yet, and what went wrong with
+    /// one of them.
+    asking: usize,
+    missed: Option<Error>,
     player: Option<(Entity<Player>, Subscription)>,
     focus: FocusHandle,
     _watch: Vec<Subscription>,
@@ -253,30 +282,95 @@ impl Browse {
             behind: (None, None),
             dwell: Task::ready(()),
             note: None,
+            refresh: Refresh::Rest,
+            update: Update::Unknown,
+            asking: 0,
+            missed: None,
             player: None,
             focus,
             _watch: watch,
         };
         this.load_home(cx);
+        if settings::get(cx).check_updates {
+            this.look_for_update(cx);
+        }
         this
     }
 
     /// Asks the server away from the interface, then hands over the answer.
     fn ask<T: Send + 'static>(
-        &self,
+        &mut self,
         cx: &mut Context<Self>,
         question: impl FnOnce(Library) -> Result<T> + Send + 'static,
         answer: impl FnOnce(&mut Self, Result<T>, &mut Context<Self>) + 'static,
     ) {
         let library = self.library.clone();
+        self.asking += 1;
         cx.spawn(async move |this, cx| {
             let r = cx
                 .background_executor()
                 .spawn(async move { question(library) })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.asking -= 1;
+                this.missed = this.missed.or(r.as_ref().err().copied());
                 answer(this, r, cx);
+                this.refreshed(cx);
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Everything on this page, new from the server. What is there stays
+    /// readable meanwhile.
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.refresh == Refresh::Busy || self.page == Page::Settings {
+            return;
+        }
+        (self.refresh, self.missed) = (Refresh::Busy, None);
+        self.pictures.update(cx, |p, _| p.retry());
+        self.arrive(cx);
+        if self.page == Page::Search {
+            let words = self.query.read(cx).value().trim().to_owned();
+            if !words.is_empty() {
+                let asked = words.clone();
+                self.ask(
+                    cx,
+                    move |l| l.search(&words),
+                    move |this, r, cx| {
+                        // Somebody may have typed on.
+                        if this.query.read(cx).value().trim() == asked {
+                            this.found.get_or_insert(Load::Wait).take(r.map(Arc::new));
+                        }
+                    },
+                );
+            }
+        }
+        if self.asking == 0 {
+            self.refresh = Refresh::Rest;
+        }
+    }
+
+    /// Was that the last answer of a refresh?
+    fn refreshed(&mut self, cx: &mut Context<Self>) {
+        if self.refresh != Refresh::Busy || self.asking > 0 {
+            return;
+        }
+        if let Some(e) = self.missed.take() {
+            self.refresh = Refresh::Rest;
+            let why = crate::connect::explain(e, &self.session.server.name);
+            self.note = Some(format!("Not refreshed. {why}").into());
+            return;
+        }
+        self.refresh = Refresh::Done;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(FRESH).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.refresh == Refresh::Done {
+                    this.refresh = Refresh::Rest;
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -440,7 +534,7 @@ impl Browse {
             return;
         }
         match &page {
-            Page::Item(_) | Page::Search | Page::Account => self.back.push(self.page.clone()),
+            Page::Item(_) | Page::Search | Page::Settings => self.back.push(self.page.clone()),
             _ => self.back.clear(),
         }
         self.page = page;
@@ -457,7 +551,7 @@ impl Browse {
             Page::Films => self.load_all(Kind::Movie, cx),
             Page::Shows => self.load_all(Kind::Series, cx),
             Page::Item(id) => self.load_item(&id, cx),
-            Page::Search | Page::Account => {}
+            Page::Search | Page::Settings => {}
         }
         cx.notify();
     }
@@ -681,6 +775,13 @@ impl Browse {
         self.player.is_some()
     }
 
+    /// Is a refresh still going on, and what does the page complain about?
+    #[cfg(test)]
+    pub fn test_fresh(&self) -> (bool, String) {
+        let note = self.note.clone().unwrap_or_default();
+        (self.refresh == Refresh::Busy, note.to_string())
+    }
+
     /// The page in words, for the journey tests.
     #[cfg(test)]
     pub fn describe(&self, cx: &App) -> String {
@@ -710,7 +811,7 @@ impl Browse {
                 "found {}",
                 self.found.as_ref().map_or("nothing yet".into(), count)
             ),
-            Page::Account => "account".into(),
+            Page::Settings => "settings".into(),
             Page::Item(id) => {
                 let d = &self.details[id];
                 format!(
@@ -775,6 +876,10 @@ impl Browse {
                 let i = all.into_iter().find(|s| s.id == "s15").unwrap();
                 self.open(i, window, cx)
             }
+            "refresh" => {
+                self.refresh(cx);
+                assert!(self.refresh == Refresh::Busy);
+            }
             "first show" => {
                 let i = self.shows.ready().unwrap()[0].clone();
                 self.open(i, window, cx)
@@ -818,7 +923,7 @@ impl Browse {
                 self.focus.focus(window, cx);
                 self.go_back(cx);
             }
-            "f5" => self.arrive(cx),
+            "f5" => self.refresh(cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -866,10 +971,27 @@ impl Browse {
                         .prefix(ui::icon("search").size(px(16.))),
                 ),
             )
-            .child(
-                ui::round("account", "user-round", "Server and account", cx)
-                    .on_click(cx.listener(|this, _, _, cx| this.open_page(Page::Account, cx))),
-            )
+            .child({
+                let (icon, tip) = match self.refresh {
+                    Refresh::Done => ("check", "Up to date"),
+                    _ => ("refresh-cw", "Refresh (F5)"),
+                };
+                ui::round("refresh", icon, tip, cx)
+                    .loading_icon(ui::icon("refresh-cw").size(px(20.)))
+                    .loading(self.refresh == Refresh::Busy)
+                    .disabled(self.page == Page::Settings)
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx)))
+            })
+            .child({
+                let (icon, tip) = match &self.update {
+                    Update::Ready(v) => {
+                        ("circle-arrow-up", format!("Settings. Version {v} is ready"))
+                    }
+                    _ => ("settings", "Settings".into()),
+                };
+                ui::round("settings", icon, &tip, cx)
+                    .on_click(cx.listener(|this, _, _, cx| this.open_page(Page::Settings, cx)))
+            })
     }
 
     /// The artwork behind Home and the item page, with room to read on it.
@@ -2092,30 +2214,258 @@ impl Browse {
             .on_click(cx.listener(move |this, _, w, cx| this.play(c.clone(), None, w, cx)))
     }
 
-    fn account(&self, cx: &mut Context<Self>) -> Div {
-        let s = &self.session;
-        v_flex()
-            .p_6()
-            .max_w(px(560.))
-            .child(ui::title(s.user.name.clone()))
-            .child(div().mt_2().text_color(theme::text_2()).child(format!(
-                "Signed in to {}, Jellyfin {}, {}",
-                s.server.name, s.server.version, s.server.url
-            )))
+    fn settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = settings::get(cx);
+        let part = |words: &'static str| {
+            div()
+                .mt_8()
+                .mb_2()
+                .text_size(px(ts::SECTION))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(words)
+        };
+        // What it is, what it does, and the thing to change it with.
+        let line = |name: SharedString, more: SharedString, control: AnyElement| {
+            h_flex()
+                .min_h(px(64.))
+                .py_3()
+                .gap_6()
+                .border_t_1()
+                .border_color(theme::glass())
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().font_weight(FontWeight::MEDIUM).child(name))
+                        .child(div().text_color(theme::text_2()).child(more)),
+                )
+                .child(div().flex_shrink_0().child(control))
+        };
+        let switch = |id: &'static str,
+                      name: &'static str,
+                      more: &'static str,
+                      on: bool,
+                      set: fn(&mut Settings, bool),
+                      cx: &mut Context<Self>| {
+            let s = Switch::new(id)
+                .checked(on)
+                .cursor_pointer()
+                .accessibility_label(name)
+                .on_change(cx.listener(move |_, on: &bool, _, cx| {
+                    settings::change(cx, |s| set(s, *on));
+                    cx.notify();
+                }));
+            line(name.into(), more.into(), s.into_any_element())
+        };
+        let quality = h_flex()
+            .gap_1()
+            .children(QUALITIES.iter().enumerate().map(|(n, q)| {
+                ui::chip(("quality", n), q.name, now.quality == n, cx)
+                    .tooltip(q.hint)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        settings::change(cx, |s| s.quality = n);
+                        cx.notify();
+                    }))
+            }));
+        let size = |id: &'static str, icon, tip, by: i32, cx: &mut Context<Self>| {
+            let end = (now.subtitle_size + by).clamp(50, 200) == now.subtitle_size;
+            ui::round(id, icon, tip, cx)
+                .disabled(end)
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    settings::change(cx, |s| {
+                        s.subtitle_size = (s.subtitle_size + by).clamp(50, 200)
+                    });
+                    cx.notify();
+                }))
+        };
+        let size = h_flex()
+            .child(size("smaller", "minus", "Smaller", -10, cx))
             .child(
-                div().mt_4().text_color(theme::text_2()).child(
-                    "Nothing from your library is saved on this computer. Only the sign-in is.",
-                ),
+                div()
+                    .w(px(64.))
+                    .text_center()
+                    .child(format!("{} %", now.subtitle_size)),
+            )
+            .child(size("bigger", "plus", "Bigger", 10, cx));
+        let sample = div()
+            .h(px(72.))
+            .mb_3()
+            .rounded(px(8.))
+            .bg(theme::panel())
+            .flex()
+            .items_center()
+            .justify_center()
+            .overflow_hidden()
+            .child(
+                div()
+                    .text_size(px(22. * now.subtitle_size as f32 / 100.))
+                    .line_height(relative(1.2))
+                    .child("Subtitles look like this"),
+            );
+        let s = &self.session;
+        let page = v_flex()
+            .w_full()
+            .max_w(px(720.))
+            .px_6()
+            .pb_8()
+            .child(ui::title("Settings"))
+            .child(part("Playback"))
+            .child(line(
+                "Quality".into(),
+                "Lower helps on a slow connection. Your server makes the smaller copy.".into(),
+                quality.into_any_element(),
+            ))
+            .child(switch(
+                "play-next",
+                "Play the next episode",
+                "When one ends, the next starts by itself.",
+                now.play_next,
+                |s, on| s.play_next = on,
+                cx,
+            ))
+            .child(switch(
+                "skip-intros",
+                "Skip intros",
+                "Without asking, where your server knows the times.",
+                now.skip_intros,
+                |s, on| s.skip_intros = on,
+                cx,
+            ))
+            .child(part("Subtitles"))
+            .child(line(
+                "Size".into(),
+                "For everything you watch on this computer.".into(),
+                size.into_any_element(),
+            ))
+            .child(sample)
+            .child(part("Account"))
+            .child(line(
+                s.user.name.clone().into(),
+                format!(
+                    "{}, Jellyfin {}, {}",
+                    s.server.name, s.server.version, s.server.url
+                )
+                .into(),
+                ui::quiet("sign-out", cx)
+                    .icon(ui::icon("log-out"))
+                    .label("Sign out")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SignOut)))
+                    .into_any_element(),
+            ))
+            .child(
+                div()
+                    .text_color(theme::text_2())
+                    .child("Only your sign-in and these settings are kept on this computer."),
+            )
+            .child(part("About"))
+            .child(self.about(cx))
+            .child(switch(
+                "check-updates",
+                "Look for updates when Kinocta starts",
+                "Asks GitHub for the newest version. Nothing about you is sent.",
+                now.check_updates,
+                |s, on| s.check_updates = on,
+                cx,
+            ));
+        div()
+            .size_full()
+            .relative()
+            .child(
+                div()
+                    .id("settings")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scrolls[3])
+                    .pt_6()
+                    .child(page),
+            )
+            .vertical_scrollbar(&self.scrolls[3])
+    }
+
+    /// The logo, the version, and if there is a newer one.
+    fn about(&self, cx: &mut Context<Self>) -> Div {
+        let more = match &self.update {
+            Update::Unknown => format!("Version {VERSION}"),
+            Update::Busy => format!("Version {VERSION}. Looking for a newer one"),
+            Update::Newest => format!("Version {VERSION}. This is the newest"),
+            Update::Ready(v) => format!("Version {VERSION}. Version {v} is ready to download"),
+            Update::Failed => format!("Version {VERSION}. GitHub did not answer, try again later"),
+        };
+        let button = match &self.update {
+            Update::Ready(_) => ui::primary("download", cx)
+                .icon(ui::icon("download"))
+                .label("Open the download page")
+                .on_click(|_, _, cx| cx.open_url(&format!("{HOME}/releases/latest"))),
+            u => ui::quiet("look", cx)
+                .icon(ui::icon("refresh-cw"))
+                .label("Check for updates")
+                .loading(*u == Update::Busy)
+                .on_click(cx.listener(|this, _, _, cx| this.look_for_update(cx))),
+        };
+        h_flex()
+            .py_4()
+            .gap_4()
+            .border_t_1()
+            .border_color(theme::glass())
+            .child(img(logo()).size(px(56.)).flex_shrink_0())
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(px(ts::SECTION))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(APP_NAME),
+                    )
+                    .child(div().mt_1().text_color(theme::text_2()).child(more))
+                    .child(
+                        div()
+                            .text_color(theme::text_2())
+                            .child("Free and open source, GPL-3.0"),
+                    ),
             )
             .child(
-                h_flex().mt_6().child(
-                    ui::quiet("sign-out", cx)
-                        .icon(ui::icon("log-out"))
-                        .label("Sign out")
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(SignOut))),
+                v_flex().gap_2().flex_shrink_0().child(button).child(
+                    ui::quiet("source", cx)
+                        .icon(ui::icon("external-link"))
+                        .label("Source code")
+                        .on_click(|_, _, cx| cx.open_url(HOME)),
                 ),
             )
     }
+
+    fn look_for_update(&mut self, cx: &mut Context<Self>) {
+        if self.update == Update::Busy {
+            return;
+        }
+        self.update = Update::Busy;
+        cx.spawn(async move |this, cx| {
+            let r = cx
+                .background_executor()
+                .spawn(async { newest_version() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.update = match r {
+                    Ok(v) if newer(&v, VERSION) => Update::Ready(v),
+                    Ok(_) => Update::Newest,
+                    Err(_) => Update::Failed,
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+}
+
+/// The app's own icon, in its colours.
+fn logo() -> Arc<Image> {
+    static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
+        let svg = include_bytes!("../assets/icon/icon.svg").to_vec();
+        Arc::new(Image::from_bytes(ImageFormat::Svg, svg))
+    });
+    LOGO.clone()
 }
 
 impl Detail {
@@ -2340,7 +2690,7 @@ impl Render for Browse {
                     .into_any_element(),
             },
             Page::Item(id) => self.detail(&id, window, cx).into_any_element(),
-            Page::Account => self.account(cx).into_any_element(),
+            Page::Settings => self.settings(cx).into_any_element(),
         };
         div()
             .size_full()

@@ -12,10 +12,12 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::api::{Error, Result};
-use crate::library::{Choice, Item, Library, Playable, Shape, Strip};
+use crate::library::{Beside, Choice, Item, Library, Playable, Shape, Smaller, Strip, QUALITIES};
+use crate::media;
 use crate::motion::{Motion, QUICK};
 use crate::mpv::{pane, Event, Mpv, Rect, Track};
 use crate::pictures::{self, Pictures};
+use crate::settings;
 use crate::theme::{self, size as ts};
 use crate::ui;
 
@@ -51,13 +53,14 @@ enum Panel {
     Episodes,
     Audio,
     Subtitles,
+    Quality,
     Info,
 }
 
 /// The player is done. What was seen, as (id, seconds, watched to the end).
 pub struct Closed(pub Vec<(String, f64, bool)>);
 
-type Report = (&'static str, String, String, f64, bool);
+type Report = (&'static str, String, String, Option<String>, f64, bool);
 
 pub struct Player {
     library: Library,
@@ -66,6 +69,10 @@ pub struct Player {
     at: usize,
     start: f64,
     engine: Option<Mpv>,
+    keys: Option<media::Keys>,
+    /// The intro of this file was skipped by itself. Once is enough: somebody
+    /// who goes back wants to see it.
+    skipped: bool,
     state: State,
     source: String,
     marks: Vec<(bool, f64, f64)>,
@@ -88,7 +95,17 @@ pub struct Player {
     on_bar: bool,
     /// Where the subtitles stand, in percent.
     line: i32,
+    /// What was chosen for this show or film, as the server keeps it.
     choice: Choice,
+    /// What this file should play: the choice, or what was on a moment ago.
+    want: Choice,
+    carry: Option<Choice>,
+    /// Subtitles on their way, and those that did not come.
+    fetching: Option<String>,
+    lost: Option<String>,
+    /// A place in `QUALITIES`.
+    quality: usize,
+    smaller: Option<Smaller>,
     subtitle_size: i32,
     subtitle_delay: i32,
     facts: Vec<(&'static str, String)>,
@@ -113,7 +130,7 @@ pub struct Player {
     frame: Option<((u32, u32, u32), Arc<RenderImage>)>,
     asked: Option<(u32, Task<()>)>,
     /// Subtitle files beside the film, waiting for it to load.
-    subtitles: Vec<(String, String, String)>,
+    subtitles: Vec<Beside>,
     shown: bool,
     stage: Rc<Stage>,
     list: UniformListScrollHandle,
@@ -216,14 +233,15 @@ impl Player {
         let (reports, heard) = mpsc::channel::<Report>();
         let teller = library.clone();
         std::thread::spawn(move || {
-            for (what, id, source, at, paused) in heard {
-                let _ = teller.report(what, &id, &source, at, paused);
+            for (what, id, source, copy, at, paused) in heard {
+                let _ = teller.report(what, &id, &source, copy.as_deref(), at, paused);
             }
         });
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let mut this = Self {
             engine: Mpv::new(window),
+            keys: media::Keys::new(window),
             library,
             pictures,
             queue,
@@ -234,6 +252,7 @@ impl Player {
             marks: vec![],
             position: start,
             length: 0.,
+            skipped: false,
             paused: false,
             muted: false,
             waiting: false,
@@ -248,7 +267,13 @@ impl Player {
             on_bar: false,
             line: 100,
             choice: Choice::default(),
-            subtitle_size: 100,
+            want: Choice::default(),
+            carry: None,
+            fetching: None,
+            lost: None,
+            quality: settings::get(cx).quality,
+            smaller: None,
+            subtitle_size: settings::get(cx).subtitle_size,
             subtitle_delay: 0,
             facts: vec![],
             facts_at: Instant::now(),
@@ -293,6 +318,13 @@ impl Player {
             .filter(|n| special || n.season != Some(0))
     }
 
+    fn previous(&self) -> Option<&Item> {
+        let special = self.item().season == Some(0);
+        self.queue
+            .get(self.at.checked_sub(1)?)
+            .filter(|n| special || n.season != Some(0))
+    }
+
     /// The rest of the show arrived after the episode was started.
     pub fn set_queue(&mut self, queue: Arc<Vec<Item>>, cx: &mut Context<Self>) {
         if let Some(at) = queue.iter().position(|e| e.id == self.item().id) {
@@ -320,6 +352,7 @@ impl Player {
         self.source.clear();
         self.forget_sheets(cx);
         self.keep_credits = false;
+        self.skipped = false;
         self.state = State::Opening;
         self.curtain.go(1., QUICK);
         self.wake();
@@ -332,20 +365,25 @@ impl Player {
             return;
         }
         let (library, id) = (self.library.clone(), self.item().id.clone());
-        let whole = self.whole();
+        let (whole, quality, carry) = (self.whole(), self.quality, self.carry.clone());
+        self.smaller = None;
+        (self.fetching, self.lost) = (None, None);
         self.opening = cx.spawn(async move |this, cx| {
             let r = cx
                 .background_executor()
                 .spawn(async move {
+                    let choice = library.choice(&whole);
+                    let want = carry.unwrap_or_else(|| choice.clone());
                     (
-                        library.playable(&id),
+                        library.playable(&id, quality, &want),
                         library.marks(&id),
-                        library.choice(&whole),
+                        (choice, want),
                     )
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.choice = r.2;
+                (this.choice, this.want) = r.2;
+                this.carry = None;
                 this.opened(r.0, r.1, cx)
             });
         });
@@ -361,25 +399,37 @@ impl Player {
         self.marks = marks;
         match (p, &self.engine) {
             (Ok(p), Some(e)) => {
+                if p.smaller.is_some() && self.want.subtitles.is_none() {
+                    // From the file itself the engine finds these alone.
+                    let first = p.subtitles.iter().find(|s| s.first);
+                    self.want.subtitles = first.map(|s| s.key.clone());
+                }
                 // The languages of last time, before the first sound.
                 let lang = |c: &Option<String>| {
                     let c = c.as_deref().unwrap_or("");
                     c.split('|').next().unwrap_or("").to_owned()
                 };
-                let off = self.choice.subtitles.as_deref() == Some("no");
+                let off = self.want.subtitles.as_deref() == Some("no");
                 e.set("aid", "auto");
                 e.set("sid", if off { "no" } else { "auto" });
-                e.set("alang", &lang(&self.choice.audio));
+                e.set("alang", &lang(&self.want.audio));
                 let slang = if off {
                     String::new()
                 } else {
-                    lang(&self.choice.subtitles)
+                    lang(&self.want.subtitles)
                 };
                 e.set("slang", &slang);
                 e.open(&p.url, &self.library.client.authorization(), self.start);
                 self.source = p.source;
                 self.strip = p.strip;
+                self.smaller = p.smaller;
                 self.subtitles = p.subtitles;
+            }
+            (Err(Error::NoSmaller), _) => {
+                self.state = State::Failed(
+                    "The server does not lower the quality".into(),
+                    "It is probably switched off for your account. The owner of the server can allow it. The original quality still works.".into(),
+                )
             }
             (Err(e), _) => {
                 self.state = State::Failed(
@@ -412,6 +462,7 @@ impl Player {
             what,
             self.item().id.clone(),
             self.source.clone(),
+            self.smaller.as_ref().map(|s| s.session.clone()),
             self.position,
             self.paused,
         );
@@ -440,6 +491,43 @@ impl Player {
         self.open(start, cx);
     }
 
+    fn play_previous(&mut self, cx: &mut Context<Self>) {
+        if self.previous().is_some() {
+            self.leave(false);
+            self.at -= 1;
+            self.open(0., cx);
+        }
+    }
+
+    /// The keyboard's own keys, and what the system shows about the film.
+    fn media(&mut self, cx: &mut Context<Self>) {
+        let pressed = self.keys.as_ref().map_or(vec![], media::Keys::pressed);
+        for key in pressed {
+            match key {
+                media::Key::Play => self.set("pause", "no"),
+                media::Key::Pause => self.set("pause", "yes"),
+                media::Key::Next => self.play_next(cx),
+                media::Key::Previous => self.play_previous(cx),
+            }
+            self.wake();
+        }
+        let i = self.item();
+        let code = i.code();
+        let now = media::Now {
+            title: i.title().to_owned(),
+            more: match code.is_empty() {
+                true => String::new(),
+                false => format!("{code}  {}", i.name),
+            },
+            paused: self.paused,
+            next: self.next().is_some(),
+            previous: self.previous().is_some(),
+        };
+        if let Some(k) = &mut self.keys {
+            k.tell(now);
+        }
+    }
+
     fn play_next(&mut self, cx: &mut Context<Self>) {
         if self.next().is_some() {
             self.leave(false);
@@ -461,6 +549,8 @@ impl Player {
     }
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.media(cx);
+        let settings = settings::get(cx);
         let events = self.engine.as_ref().map_or(vec![], Mpv::events);
         // With nothing on the picture there is nothing to draw again.
         let quiet = |e: &Event| matches!(e, Event::Number("time-pos", _));
@@ -471,15 +561,30 @@ impl Player {
                 Event::Loaded => {
                     self.state = State::Playing;
                     self.report("");
-                    for (url, title, lang) in std::mem::take(&mut self.subtitles) {
-                        self.run(&["sub-add", &url, "auto", &title, &lang]);
+                    let size = self.subtitle_size as f32 / 100.;
+                    self.set("sub-scale", &format!("{size:.2}"));
+                    if self.smaller.is_none() {
+                        for s in &self.subtitles {
+                            self.run(&["sub-add", &s.url, "auto", &s.name, &s.lang]);
+                        }
                     }
+                    self.tracks = self.read_tracks();
+                    self.choose_again();
                     self.wake();
+                }
+                Event::NoSubtitles(n) => {
+                    let key = self.subtitles.get(n).map(|s| s.key.clone());
+                    // Somebody may have chosen others meanwhile.
+                    if key.is_some() && key == self.fetching {
+                        self.lost = self.fetching.take();
+                        self.want.subtitles = Some("no".into());
+                        self.tracks = self.read_tracks();
+                    }
                 }
                 Event::Shown => self.curtain.go(0., CURTAIN),
                 Event::Ended => {
                     self.leave(true);
-                    if self.next().is_some() {
+                    if settings.play_next && self.next().is_some() {
                         self.at += 1;
                         self.open(0., cx);
                     } else {
@@ -520,6 +625,11 @@ impl Player {
             .is_some_and(|t| t.elapsed() > Duration::from_millis(400))
         {
             self.dragged = None;
+        }
+        let playing = self.state == State::Playing && self.dragged.is_none();
+        if settings.skip_intros && playing && !self.skipped && self.intro_end().is_some() {
+            self.skipped = true;
+            self.skip_intro();
         }
         if self.state == State::Playing && self.reported.elapsed() > REPORT {
             self.report("/Progress");
@@ -644,7 +754,80 @@ impl Player {
     }
 
     fn read_tracks(&self) -> Vec<Track> {
-        self.engine.as_ref().map_or(vec![], Mpv::tracks)
+        let mut l = self.engine.as_ref().map_or(vec![], Mpv::tracks);
+        // They arrive in any order. Show them in the order of the file.
+        let place = |t: &Track| {
+            let url = t.beside.as_ref()?;
+            self.subtitles.iter().position(|s| s.url == *url)
+        };
+        l.sort_by_key(|t| (t.audio, place(t)));
+        for t in l.iter_mut() {
+            if let Some(n) = place(t) {
+                t.key = self.subtitles[n].key.clone();
+            }
+        }
+        if let Some(s) = &self.smaller {
+            // Beside a copy only the subtitles somebody wants are fetched: a
+            // film can have dozens, and the connection is slow.
+            let none = !l.iter().any(|t| !t.audio && t.on);
+            for (n, s) in self.subtitles.iter().enumerate() {
+                if !l.iter().any(|t| t.beside.as_ref() == Some(&s.url)) {
+                    l.push(Track {
+                        audio: false,
+                        id: waiting(n),
+                        name: s.name.clone(),
+                        key: s.key.clone(),
+                        on: none && self.fetching.as_ref() == Some(&s.key),
+                        beside: Some(s.url.clone()),
+                    });
+                }
+            }
+            l.sort_by_key(|t| (t.audio, place(t)));
+            // The copy has one sound track. The file has these.
+            l.retain(|t| !t.audio);
+            l.extend(s.sounds.iter().map(|(n, name, key)| Track {
+                audio: true,
+                id: *n,
+                name: name.clone(),
+                key: key.clone(),
+                on: s.sound == Some(*n),
+                beside: None,
+            }));
+        }
+        l
+    }
+
+    /// Another picture quality, from the same place in the film.
+    fn choose_quality(&mut self, n: usize, cx: &mut Context<Self>) {
+        if self.quality == n && !matches!(self.state, State::Failed(..)) {
+            return;
+        }
+        self.quality = n;
+        settings::change(cx, |s| s.quality = n);
+        self.reopen(cx);
+    }
+
+    fn reopen(&mut self, cx: &mut Context<Self>) {
+        if self.state == State::Playing {
+            self.report("/Stopped");
+        }
+        // The same sound and subtitles as now, chosen or not.
+        self.tracks = self.read_tracks();
+        let on = |audio| self.tracks.iter().find(|t| t.audio == audio && t.on);
+        match self.state {
+            State::Playing => {
+                self.carry = Some(Choice {
+                    audio: on(true).map(|t| t.key.clone()),
+                    subtitles: Some(on(false).map_or("no".into(), |t| t.key.clone())),
+                })
+            }
+            State::Failed(..) => self.carry = Some(self.want.clone()),
+            // Not there yet: whatever was on its way stays on its way.
+            State::Opening => {}
+        }
+        self.panel = None;
+        self.pop.go(0., QUICK);
+        self.open(self.position, cx);
     }
 
     fn resting(&self) -> bool {
@@ -706,6 +889,7 @@ impl Player {
         match panel {
             Panel::Episodes => self.list.scroll_to_item(self.at, ScrollStrategy::Center),
             Panel::Audio | Panel::Subtitles => self.tracks = self.read_tracks(),
+            Panel::Quality => {}
             Panel::Info => self.read_facts(),
         }
         cx.notify();
@@ -732,10 +916,12 @@ impl Player {
             "m" => self.run(&["cycle", "mute"]),
             "f" => self.full_screen(window),
             "n" => self.play_next(cx),
+            "p" => self.play_previous(cx),
             "e" if self.queue.len() > 1 => self.show(Panel::Episodes, cx),
             "a" => self.show(Panel::Audio, cx),
             "c" => self.show(Panel::Subtitles, cx),
             "i" => self.show(Panel::Info, cx),
+            "q" => self.show(Panel::Quality, cx),
             "s" => self.skip_intro(),
             "escape" => {
                 if self.panel.is_some() {
@@ -884,54 +1070,69 @@ impl Player {
             return None;
         }
         let art = self.item().picture(Shape::Backdrop);
-        let words =
-            match &self.state {
-                State::Failed(what, why) => v_flex()
-                    .occlude()
-                    .items_center()
-                    .gap_3()
-                    .max_w(px(460.))
-                    .child(
-                        div()
-                            .text_size(px(ts::SECTION))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(what.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_color(theme::text_2())
-                            .text_center()
-                            .child(why.clone()),
-                    )
-                    .child(
-                        h_flex()
-                            .mt_3()
-                            .gap_2()
-                            .child(ui::primary("again", cx).label("Try again").on_click(
-                                cx.listener(|this, _, w, cx| {
-                                    if this.engine.is_none() {
-                                        this.engine = Mpv::new(w);
-                                    }
-                                    let at = this.position;
-                                    this.open(at, cx);
-                                }),
-                            ))
-                            .child(
-                                ui::quiet("leave", cx)
-                                    .label("Back")
-                                    .on_click(cx.listener(|this, _, w, cx| this.close(w, cx))),
+        let words = match &self.state {
+            State::Failed(what, why) => v_flex()
+                .occlude()
+                .items_center()
+                .gap_3()
+                .max_w(px(460.))
+                .child(
+                    div()
+                        .text_size(px(ts::SECTION))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(what.clone()),
+                )
+                .child(
+                    div()
+                        .text_color(theme::text_2())
+                        .text_center()
+                        .child(why.clone()),
+                )
+                .child(
+                    h_flex()
+                        .mt_3()
+                        .gap_2()
+                        .children(match self.quality {
+                            // The way out when the server cannot do it.
+                            1.. => Some(
+                                ui::primary("original", cx)
+                                    .label("Play the original")
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.choose_quality(0, cx)),
+                                    ),
                             ),
-                    ),
-                _ => v_flex()
-                    .items_center()
-                    .gap_3()
-                    .child(ui::title(self.item().title().to_owned()))
-                    .child(
-                        div()
-                            .text_color(theme::text_2())
-                            .child(format!("Opening {}", self.item().name)),
-                    ),
-            };
+                            0 => None,
+                        })
+                        .child(
+                            match self.quality {
+                                1.. => ui::quiet("again", cx),
+                                0 => ui::primary("again", cx),
+                            }
+                            .label("Try again")
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                if this.engine.is_none() {
+                                    this.engine = Mpv::new(w);
+                                }
+                                let at = this.position;
+                                this.open(at, cx);
+                            })),
+                        )
+                        .child(
+                            ui::quiet("leave", cx)
+                                .label("Back")
+                                .on_click(cx.listener(|this, _, w, cx| this.close(w, cx))),
+                        ),
+                ),
+            _ => v_flex()
+                .items_center()
+                .gap_3()
+                .child(ui::title(self.item().title().to_owned()))
+                .child(
+                    div()
+                        .text_color(theme::text_2())
+                        .child(format!("Opening {}", self.item().name)),
+                ),
+        };
         let solid = matches!(self.state, State::Failed(..));
         Some(
             div()
@@ -987,7 +1188,10 @@ impl Player {
     fn next_card(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let v = self.next_card.now();
         let n = self.next().filter(|_| v > 0.)?.clone();
-        let left = ui::clock(self.length - self.position);
+        let when = match settings::get(cx).play_next {
+            true => format!("Next episode in {}", ui::clock(self.length - self.position)),
+            false => "Next episode".into(),
+        };
         let still = ui::art(&self.pictures, n.picture(Shape::Still), cx);
         Some(
             floating("next-card", v)
@@ -1003,11 +1207,7 @@ impl Player {
                             v_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .child(
-                                    div()
-                                        .text_color(theme::text_2())
-                                        .child(format!("Next episode in {left}")),
-                                )
+                                .child(div().text_color(theme::text_2()).child(when))
                                 .child(
                                     div()
                                         .text_size(px(16.))
@@ -1085,6 +1285,12 @@ impl Player {
                     .disabled(!playing)
                     .on_click(cx.listener(|this, _, _, _| this.skip(30.))),
             )
+            .when(self.previous().is_some(), |d| {
+                d.child(
+                    ui::round("previous", "skip-back", "Previous episode (P)", cx)
+                        .on_click(cx.listener(|this, _, _, cx| this.play_previous(cx))),
+                )
+            })
             .when(self.next().is_some(), |d| {
                 d.child(
                     ui::round("next", "skip-forward", "Next episode (N)", cx)
@@ -1118,6 +1324,7 @@ impl Player {
             })
             .child(door(Panel::Audio, "audio-lines", "Audio (A)", cx))
             .child(door(Panel::Subtitles, "captions", "Subtitles (C)", cx))
+            .child(door(Panel::Quality, "gauge", "Quality (Q)", cx))
             .child(door(Panel::Info, "info", "About this file (I)", cx))
             .child(
                 ui::round(
@@ -1272,6 +1479,7 @@ impl Player {
             Panel::Episodes => "Episodes",
             Panel::Audio => "Audio",
             Panel::Subtitles => "Subtitles",
+            Panel::Quality => "Quality",
             Panel::Info => "About this file",
         };
         let card = floating("popup", v)
@@ -1309,6 +1517,7 @@ impl Player {
                 .when(self.tracks.iter().any(|t| !t.audio && t.on), |d| {
                     d.child(self.subtitle_look(cx))
                 }),
+            Panel::Quality => card.child(self.qualities(cx)),
             Panel::Info => card.child(self.info()),
         })
     }
@@ -1387,26 +1596,27 @@ impl Player {
             .vertical_scrollbar(&self.list)
     }
 
+    fn qualities(&self, cx: &mut Context<Self>) -> Div {
+        v_flex()
+            .px_2()
+            .pb_3()
+            .gap(px(2.))
+            .children(QUALITIES.iter().enumerate().map(|(n, q)| {
+                row(format!("quality-{n}").into(), q.name, self.quality == n)
+                    .child(div().text_color(theme::text_2()).child(q.hint))
+                    .on_click(cx.listener(move |this, _, _, cx| this.choose_quality(n, cx)))
+            }))
+            .child(
+                div()
+                    .px_3()
+                    .pt_2()
+                    .text_size(px(ts::SMALL))
+                    .text_color(theme::text_2())
+                    .child("Lower quality helps on a slow connection. Your server makes the smaller copy while you watch."),
+            )
+    }
+
     fn choices(&self, audio: bool, cx: &mut Context<Self>) -> Div {
-        let row = |id: SharedString, name: String, on: bool| {
-            h_flex()
-                .id(id)
-                .min_h(px(44.))
-                .py_2()
-                .px_3()
-                .gap_3()
-                .rounded(px(8.))
-                .cursor_pointer()
-                .when(on, |d| d.bg(theme::glass()))
-                .hover(|s| s.bg(theme::glass_hover()))
-                .child(
-                    div()
-                        .size(px(16.))
-                        .flex_shrink_0()
-                        .when(on, |d| d.child(ui::icon("check").size(px(16.)))),
-                )
-                .child(div().flex_1().min_w_0().child(name))
-        };
         let some = self.tracks.iter().filter(|t| t.audio == audio);
         let off = !some.clone().any(|t| t.on);
         let none = some.clone().count() == 0;
@@ -1427,17 +1637,43 @@ impl Player {
                 )
             })
             .when(!audio, |l| {
-                let name = if none { "This file has none" } else { "Off" };
+                let drawn = self.smaller.as_ref().is_some_and(|s| s.drawn);
+                let name = match none {
+                    true if drawn => "None in this quality",
+                    true => "This file has none",
+                    false => "Off",
+                };
                 l.child(
-                    row("sub-off".into(), name.into(), off)
+                    row("sub-off".into(), name, off)
                         .on_click(cx.listener(|this, _, _, cx| this.choose(false, None, cx))),
                 )
             })
             .children(some.map(|t| {
                 let id = t.id;
+                let how = match t.id {
+                    i if i < 0 && t.on => "Loading",
+                    _ if !t.audio && self.lost.as_ref() == Some(&t.key) => "Did not load",
+                    _ => "",
+                };
                 row(format!("{audio}{id}").into(), t.name.clone(), t.on)
+                    .child(div().text_color(theme::text_2()).child(how))
                     .on_click(cx.listener(move |this, _, _, cx| this.choose(audio, Some(id), cx)))
-            }));
+            }))
+            .when(
+                !audio && self.smaller.as_ref().is_some_and(|s| s.drawn),
+                |l| {
+                    l.child(
+                        div()
+                            .px_3()
+                            .pt_2()
+                            .text_size(px(ts::SMALL))
+                            .text_color(theme::text_2())
+                            .child(
+                                "Some subtitles of this file only work in the original quality.",
+                            ),
+                    )
+                },
+            );
         v_flex()
             .relative()
             .min_h_0()
@@ -1455,11 +1691,11 @@ impl Player {
                     by: (i32, i32),
                     cx: &mut Context<Self>| {
             let smaller = cx.listener(move |this, _, _, cx| {
-                this.adjust_subtitles(-by.0, -by.1);
+                this.adjust_subtitles(-by.0, -by.1, cx);
                 cx.notify();
             });
             let bigger = cx.listener(move |this, _, _, cx| {
-                this.adjust_subtitles(by.0, by.1);
+                this.adjust_subtitles(by.0, by.1, cx);
                 cx.notify();
             });
             h_flex()
@@ -1506,8 +1742,10 @@ impl Player {
             ))
     }
 
-    fn adjust_subtitles(&mut self, size: i32, delay: i32) {
+    fn adjust_subtitles(&mut self, size: i32, delay: i32, cx: &mut Context<Self>) {
         self.subtitle_size = (self.subtitle_size + size).clamp(50, 200);
+        let size = self.subtitle_size;
+        settings::change(cx, |s| s.subtitle_size = size);
         self.subtitle_delay = (self.subtitle_delay + delay).clamp(-300, 300);
         self.set(
             "sub-scale",
@@ -1549,24 +1787,53 @@ impl Player {
             .iter()
             .find(|t| t.audio == audio && Some(t.id) == id)
             .map_or("no".to_owned(), |t| t.key.clone());
-        if audio {
-            self.choice.audio = Some(key);
-        } else {
-            self.choice.subtitles = Some(key);
+        if !audio {
+            self.lost = None;
+        }
+        for c in [&mut self.choice, &mut self.want] {
+            let one = if audio {
+                &mut c.audio
+            } else {
+                &mut c.subtitles
+            };
+            *one = Some(key.clone());
         }
         let (library, whole, choice) = (self.library.clone(), self.whole(), self.choice.clone());
-        cx.background_executor()
-            .spawn(async move {
-                // Only a convenience: the choice works now even if this fails.
-                let _ = library.set_choice(&whole, &choice);
+        let keep = cx.background_executor().spawn(async move {
+            // Only a convenience: the choice works now even if this fails.
+            let _ = library.set_choice(&whole, &choice);
+        });
+        if audio && self.smaller.is_some() {
+            // Another sound needs another copy, made after the choice is kept.
+            cx.spawn(async move |this, cx| {
+                keep.await;
+                let _ = this.update(cx, |this, cx| this.reopen(cx));
             })
             .detach();
+        } else {
+            keep.detach();
+        }
         cx.notify();
     }
 
     fn pick(&mut self, audio: bool, id: Option<i64>) {
         let value = id.map_or("no".to_owned(), |i| i.to_string());
-        self.set(if audio { "aid" } else { "sid" }, &value);
+        if !audio {
+            self.fetching = None;
+        }
+        match &mut self.smaller {
+            Some(s) if audio => s.sound = id,
+            _ if id.is_some_and(|i| i < 0) => {
+                let mut s = self.subtitles.iter().enumerate();
+                let s = s.find(|(n, _)| Some(waiting(*n)) == id);
+                if let (Some((n, s)), Some(e)) = (s, &self.engine) {
+                    self.fetching = Some(s.key.clone());
+                    e.set("sid", "no");
+                    e.fetch_subtitles(n, &s.url, &s.name, &s.lang);
+                }
+            }
+            _ => self.set(if audio { "aid" } else { "sid" }, &value),
+        }
         for t in self.tracks.iter_mut().filter(|t| t.audio == audio) {
             t.on = Some(t.id) == id;
         }
@@ -1575,17 +1842,32 @@ impl Player {
     /// The same tracks as last time, now that this file's are known.
     fn choose_again(&mut self) {
         for (audio, want) in [
-            (true, self.choice.audio.clone()),
-            (false, self.choice.subtitles.clone()),
+            (true, self.want.audio.clone()),
+            (false, self.want.subtitles.clone()),
         ] {
-            let Some(want) = want.filter(|w| w != "no") else {
+            let Some(want) = want else {
                 continue;
             };
+            if want == "no" {
+                // Fetched subtitles may come after somebody switched them off.
+                if self.tracks.iter().any(|t| t.audio == audio && t.on) {
+                    self.pick(audio, None);
+                }
+                continue;
+            }
+            if audio && self.smaller.is_some() {
+                continue;
+            }
             if let Some(id) = same_track(&self.tracks, audio, &want) {
                 self.pick(audio, Some(id));
             }
         }
     }
+}
+
+/// The number of subtitles that are not fetched yet.
+fn waiting(place: usize) -> i64 {
+    -1 - place as i64
 }
 
 /// The track with this key, or the first in the same language. `None` when
@@ -1598,6 +1880,27 @@ fn same_track(tracks: &[Track], audio: bool, want: &str) -> Option<i64> {
         of().find(|t| !l.is_empty() && lang(&t.key) == l)
     })?;
     (!best.on).then_some(best.id)
+}
+
+/// One line to choose in a panel.
+fn row(id: SharedString, name: impl Into<SharedString>, on: bool) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .min_h(px(44.))
+        .py_2()
+        .px_3()
+        .gap_3()
+        .rounded(px(8.))
+        .cursor_pointer()
+        .when(on, |d| d.bg(theme::glass()))
+        .hover(|s| s.bg(theme::glass_hover()))
+        .child(
+            div()
+                .size(px(16.))
+                .flex_shrink_0()
+                .when(on, |d| d.child(ui::icon("check").size(px(16.)))),
+        )
+        .child(div().flex_1().min_w_0().child(name.into()))
 }
 
 /// Darkness that runs out, for words to stand on.
@@ -1671,6 +1974,7 @@ mod tests {
             name: String::new(),
             key: key.into(),
             on,
+            beside: None,
         };
         let l = [
             t(true, 1, "eng|", true),

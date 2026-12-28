@@ -28,7 +28,10 @@ Kinocta plays the films and shows on your own [Jellyfin](https://jellyfin.org) s
 
 ## Features
 
-- **Original quality.** The mpv engine plays your files as they are, with video decoding on the graphics card. Your server does not convert anything.
+- **Original quality.** The mpv engine plays your files as they are, with video decoding on the graphics card.
+- **Lower quality when you need it.** 1080p, 720p or 480p for a slow connection, made by your server while you watch.
+- **Pictures on the seek bar**, if your server has made them.
+- **Media keys.** Play, pause, next and previous on your keyboard, also when Kinocta is in the background.
 - **Subtitles and audio.** Change track, subtitle size and timing while you watch. Languages are remembered for each show.
 - **Next episode.** A card at the credits, skip intro, and the episode list inside the player.
 - **Home.** What you are watching, the next episodes, your watchlist and what is new.
@@ -61,21 +64,23 @@ You need 64-bit Windows 10 or 11.
 | `↑` `↓` | Louder, quieter |
 | `M` | Sound off |
 | `F` | Full screen |
-| `E` `A` `C` `I` | Episodes, audio, subtitles, file details |
-| `N` | Next episode |
+| `E` `A` `C` `Q` `I` | Episodes, audio, subtitles, quality, file details |
+| `N` `P` | Next episode, previous episode |
 | `S` | Skip the intro, if your server knows where it is |
 | `Esc` | Close the panel, leave full screen, go back |
 
-On the other pages: `Ctrl+K` search, `Alt+←` back, `F5` load again.
+On the other pages: `Ctrl+K` search, `Alt+←` back, `F5` refresh.
 
 ## Privacy
 
-Only your sign-in is kept on the computer. The key to your account is in Windows Credential Manager. No posters, lists or films are saved to disk. Your place, watchlist and language choices are saved on your own server. Kinocta talks to that server only.
+- No tracking and no ads. Kinocta talks to your own server.
+- Kept on the computer: your sign-in and your settings. The key to your account is in Windows Credential Manager.
+- Kept on your server: your place, watchlist and language choices.
+- Updates: Kinocta asks GitHub for the newest version only when you press the button, or at every start if you switch that on.
 
 ## Not there yet
 
-- HDR is not tested.
-- No lower quality for slow connections: the original file is always played.
+- HDR on an HDR screen is not tested. On other screens HDR films are shown in normal colours.
 - No music, photos or live TV.
 - Windows only.
 

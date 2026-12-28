@@ -6,7 +6,7 @@ pictures. Listens on this computer only and signs everybody in.
 
 `<folder>/film.mkv`, if it is there, is what every film and episode plays.
 """
-import io, json, os, pathlib, re, sys, threading, urllib.parse
+import io, json, os, pathlib, re, subprocess, sys, threading, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE, PORT = pathlib.Path(sys.argv[1]), int(sys.argv[2])
@@ -79,7 +79,7 @@ def by_id(id):
 def full(i):
     i = dict(i)
     if i["Type"] in ("Movie", "Episode"): i["Trickplay"] = {i["Id"]: {"320": {"Width": 320, "Height": 180, "TileWidth": 10, "TileHeight": 10, "ThumbnailCount": i["RunTimeTicks"] // (10 * 10_000_000), "Interval": 10000}}}
-    lang = lambda k, n, l, t, c: {"Type": k, "Index": n, "Language": l, "DisplayTitle": t, "Codec": c}
+    lang = lambda k, n, l, t, c: {"Type": k, "Index": n, "Language": l, "DisplayTitle": t, "Codec": c, "IsTextSubtitleStream": k == "Subtitle", "IsDefault": n in (1, 4)}
     i["People"] = [{"Id": f"p{n}", "Name": a, "Role": r, "Type": "Actor", "PrimaryImageTag": "1"} for n, (a, r) in enumerate(CAST)]
     i["MediaSources"] = [{"Id": i["Id"], "MediaStreams": [{"Type": "Video", "Index": 0, "Codec": "hevc", "Width": 1920, "VideoRange": "SDR"}, lang("Audio", 1, "eng", "English", "eac3"), lang("Audio", 2, "deu", "German", "aac"), lang("Audio", 3, "jpn", "Japanese", "aac"),
                           lang("Subtitle", 4, "eng", "English", "subrip"), lang("Subtitle", 5, "deu", "German", "subrip"), lang("Subtitle", 6, "spa", "Spanish", "subrip")]}]
@@ -97,6 +97,18 @@ def sheet(n):
             if os.environ.get("LABELS"): draw.text((x + 12, y + 12), f"{i // 360}:{i // 6 % 60:02}:{i % 6 * 10:02}", fill="white", stroke_fill="black", stroke_width=3, font_size=44)
         out = io.BytesIO(); big.save(out, "JPEG", quality=85); SHEETS[n] = out.getvalue()
     return SHEETS[n]
+
+# Smaller copies, made with ffmpeg in parts of six seconds, like Jellyfin does.
+# SMALLER=no says no, like a server where this is switched off. SMALLER=slow
+# loses the Spanish subtitles after three seconds.
+PART = 6
+def length():
+    out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(HERE / "film.mkv")], capture_output=True, text=True).stdout
+    return float(out)
+def part(n, wide, rate, sound):
+    return subprocess.run(["ffmpeg", "-v", "error", "-ss", str(n * PART), "-t", str(PART), "-i", str(HERE / "film.mkv"), "-map", "0:v:0", "-map", f"0:{sound}?",
+        "-vf", f"scale='min({wide},iw)':-2", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-b:v", str(rate - 128000), "-maxrate", str(rate), "-bufsize", str(rate),
+        "-c:a", "aac", "-ac", "2", "-b:a", "128k", "-output_ts_offset", str(n * PART), "-muxdelay", "0", "-f", "mpegts", "-"], capture_output=True).stdout
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -130,6 +142,20 @@ class Handler(BaseHTTPRequestHandler):
             else: name = f"{key}-{'poster' if kind == 'Primary' else 'wide'}"
             return self.send((HERE / f"{name}.jpg").read_bytes(), "image/jpeg")
         if m := re.match(r"/Videos/[^/]+/Trickplay/320/(\d+)\.jpg", p): return self.send(sheet(int(m[1])), "image/jpeg")
+        if p == "/Videos/ActiveEncodings": return self.send({})
+        if m := re.match(r"/Videos/[^/]+/[^/]+/Subtitles/(\d+)/", p):
+            print("subtitles", m[1], flush=True)
+            if m[1] == "6" and os.environ.get("SMALLER") == "slow": time.sleep(3); return self.send({}, code=500)
+            return self.send((HERE / ("deu.srt" if m[1] == "5" else "eng.srt")).read_bytes(), "text/plain")
+        if m := re.match(r"/Items/([^/]+)/PlaybackInfo", p):
+            b = json.loads(body); wide = b["DeviceProfile"]["CodecProfiles"][0]["Conditions"][0]["Value"]
+            url = f"/videos/{m[1]}/master.m3u8?wide={wide}&rate={b['MaxStreamingBitrate']}&sound={b.get('AudioStreamIndex', 1)}"
+            return self.send({"PlaySessionId": "demo", "MediaSources": [{"Id": m[1], **({} if os.environ.get("SMALLER") == "no" else {"TranscodingUrl": url})}]})
+        if p.endswith("/master.m3u8"): return self.send(f"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH={q['rate']},RESOLUTION={q['wide']}x{int(q['wide']) * 9 // 16}\nmain.m3u8?{u.query}\n".encode(), "application/x-mpegURL")
+        if p.endswith("/main.m3u8"):
+            long = length(); n = int(-(-long // PART)); each = "".join(f"#EXTINF:{min(PART, long - i * PART):.3f},\nhls1/main/{i}.ts?{u.query}\n" for i in range(n))
+            return self.send(f"#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{PART}\n#EXT-X-MEDIA-SEQUENCE:0\n{each}#EXT-X-ENDLIST\n".encode(), "application/x-mpegURL")
+        if m := re.search(r"/hls1/main/(\d+)\.ts", p): return self.send(part(int(m[1]), int(q["wide"]), int(q["rate"]), int(q["sound"])), "video/mp2t")
         if p.startswith("/Videos/"): return self.file(HERE / "film.mkv")
         if p == "/System/Info/Public": return self.send({"ServerName": "Living room", "Version": "10.11.0", "Id": "demo", "StartupWizardCompleted": True})
         if p == "/QuickConnect/Enabled": return self.send(True)
@@ -159,7 +185,11 @@ class Handler(BaseHTTPRequestHandler):
             return items(sorted((i for i in everything() if i["Type"] in q["includeitemtypes"]), key=lambda i: re.sub("^(the|a) ", "", i["Name"].lower())))
         if m := re.match(r"/Items/([^/]+)/Similar", p): return items([film(f) for f in FILMS if f[0] != m[1]][3:11])
         if m := re.match(r"/Items/([^/]+)$", p): return self.send(full(by_id(m[1])))
-        if p.startswith("/MediaSegments/"): return items([])
+        if p.startswith("/Sessions/Playing"): print(p, body.decode(), flush=True)
+        if p.startswith("/MediaSegments/"):
+            # INTRO=yes: every episode has one, from second 5 to second 60.
+            return items([{"Type": "Intro", "StartTicks": 50_000_000, "EndTicks": 600_000_000}] if os.environ.get("INTRO") and "/e-" in p else [])
+        if p == "/releases/latest": return self.send({"tag_name": os.environ.get("RELEASE", "v0.1.0")})
         self.send({})
 
 threading.stack_size(1 << 20)

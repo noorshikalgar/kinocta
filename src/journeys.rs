@@ -328,3 +328,67 @@ fn keys_work_after_the_focused_thing_is_gone(cx: &mut TestAppContext) {
     app.cx.simulate_keystrokes("escape");
     assert_eq!(app.go(""), "shows 1");
 }
+
+#[gpui::test]
+fn a_smaller_copy_has_the_language_of_last_time(cx: &mut TestAppContext) {
+    use crate::api::Error;
+    use crate::library::Choice;
+    let (fake, _dir, app) = signed_in(cx);
+    let b = app.shell.read_with(&app.cx, |s, _| s.browse());
+    let l = b.read_with(&app.cx, |b, _| b.test_library());
+    let want = |audio: &str| Choice {
+        audio: Some(audio.into()),
+        subtitles: None,
+    };
+    let p = l.playable("f2", 0, &want("jpn|")).unwrap();
+    assert!(p.url.contains("static=true"), "{}", p.url);
+    assert_eq!((p.smaller, p.subtitles.len()), (None, 0));
+
+    let p = l.playable("f2", 2, &want("jpn|Commentary")).unwrap();
+    let s = p.smaller.unwrap();
+    assert!(s.drawn, "the PGS ones are missing");
+    assert!(p
+        .url
+        .ends_with("/videos/f2/master.m3u8?rate=4000000&sound=2"));
+    assert_eq!(
+        (s.session.as_str(), s.sound, s.sounds.len()),
+        ("p1", Some(2), 2)
+    );
+    assert_eq!(p.subtitles.len(), 1, "those inside the file come beside it");
+    let sub = &p.subtitles[0];
+    assert_eq!((sub.key.as_str(), sub.first), ("eng|Full", true));
+    // Never heard of this language: the one the file prefers.
+    let p = l.playable("f2", 3, &want("hin|")).unwrap();
+    assert_eq!(p.smaller.unwrap().sound, Some(1));
+
+    fake.set(|s| s.no_smaller = true);
+    let e = l.playable("f2", 2, &Choice::default()).err();
+    assert_eq!(e, Some(Error::NoSmaller));
+    assert!(l.playable("f2", 0, &Choice::default()).is_ok());
+}
+
+#[gpui::test]
+fn a_refresh_says_when_it_did_not_work(cx: &mut TestAppContext) {
+    let (fake, _dir, mut app) = signed_in(cx);
+    let b = app.shell.read_with(&app.cx, |s, _| s.browse());
+    let fresh = |app: &App| b.read_with(&app.cx, |b, _| b.test_fresh());
+    app.go("films");
+    assert_eq!(app.go("refresh"), "films 2");
+    assert_eq!(fresh(&app), (false, String::new()));
+
+    fake.set(|s| s.broken = true);
+    assert_eq!(app.go("refresh"), "films 2", "stays readable");
+    let (busy, note) = fresh(&app);
+    assert!(!busy && note.starts_with("Not refreshed."), "{note}");
+
+    fake.set(|s| s.broken = false);
+    app.go("refresh");
+    assert_eq!(fresh(&app), (false, String::new()));
+
+    // The search asks again too.
+    app.cx.simulate_keystrokes("ctrl-k");
+    app.cx.simulate_input("film");
+    assert_eq!(app.go(""), "found 1");
+    assert_eq!(app.go("refresh"), "found 1");
+    assert!(!fresh(&app).0);
+}
