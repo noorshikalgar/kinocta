@@ -168,6 +168,55 @@ fn signed_out_by_the_server(cx: &mut TestAppContext) {
     );
 }
 
+#[gpui::test]
+fn switches_between_servers(cx: &mut TestAppContext) {
+    use crate::browse::Account;
+    let (attic, barn, (_dir, store)) = (Fake::start(), Fake::start(), store());
+    barn.set(|s| s.name = "barn");
+    let mut app = open(&store, cx);
+    let act = |app: &mut App, what: Account| {
+        app.shell
+            .update_in(&mut app.cx, |s, w, cx| s.account(&what, w, cx));
+        app.settle();
+    };
+    app.type_address(&attic.address());
+    attic.approve();
+    app.wait();
+
+    // Adding signs nobody out, and changing your mind is fine.
+    act(&mut app, Account::Add);
+    assert_eq!(app.sees(), "1 signed in, address");
+    assert_eq!(open(&store, cx).sees(), "home of test on attic, connected");
+    app.type_address(&barn.address());
+    barn.approve();
+    app.wait();
+    assert_eq!(app.sees(), "home of test on barn, connected");
+    let (mut a, mut b) = (String::new(), String::new());
+    attic.set(|s| a = s.device.clone());
+    barn.set(|s| b = s.device.clone());
+    assert!(!a.is_empty() && !b.is_empty() && a != b, "{a} {b}");
+
+    // There and back, without a code.
+    let to = store.others()[0].clone();
+    act(&mut app, Account::Switch(to));
+    assert_eq!(app.sees(), "home of test on attic, connected");
+    assert_eq!(open(&store, cx).sees(), "home of test on attic, connected");
+    let barn_person = store.others()[0].clone();
+    act(&mut app, Account::Switch(barn_person.clone()));
+    assert_eq!(app.sees(), "home of test on barn, connected");
+
+    // Signing out leaves the other one, one click away.
+    act(&mut app, Account::SignOut);
+    assert_eq!(app.sees(), "1 signed in, address");
+    assert_eq!(open(&store, cx).sees(), "1 signed in, address");
+    let left = store.others()[0].clone();
+    act(&mut app, Account::Switch(left.clone()));
+    assert_eq!(app.sees(), "home of test on attic, connected");
+    // Lost sign-in: says so and asks again.
+    act(&mut app, Account::Switch(barn_person));
+    assert!(app.sees().ends_with("for barn"), "{}", app.sees());
+}
+
 impl App {
     /// Does one thing on a page and tells what is there afterwards.
     fn go(&mut self, to: &str) -> String {

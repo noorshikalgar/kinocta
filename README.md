@@ -30,6 +30,7 @@ Kinocta plays films and shows from your own [Jellyfin](https://jellyfin.org) ser
 
 - **Original quality.** The mpv engine plays your files as they are, with video decoding on the graphics card.
 - **HDR.** HDR10, HLG and Dolby Vision films. They are shown in HDR when it is on in Windows, and in normal colours when it is not.
+- **Several servers and people.** Everybody stays signed in. Switch at the top of the window.
 - **Lower quality when you need it.** 1080p, 720p or 480p for a slow connection, made by your server while you watch.
 - **Pictures on the seek bar**, if your server has made them.
 - **Media keys.** Play, pause, next and previous on your keyboard, also when Kinocta is in the background.
@@ -75,7 +76,7 @@ On the other pages: `Ctrl+K` search, `Alt+←` back, `F5` refresh.
 ## Privacy
 
 - No tracking and no ads. Kinocta talks to your own server.
-- Kept on the computer: your sign-in and your settings. The key to your account is in Windows Credential Manager.
+- Kept on the computer: your sign-ins and your settings. The keys to your accounts are in Windows Credential Manager.
 - Kept on your server: your place, watchlist and language choices.
 - Updates: Kinocta asks GitHub for the newest version only when you press the button, or at every start if you switch that on.
 

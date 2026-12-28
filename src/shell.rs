@@ -7,8 +7,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::api::{Client, Error};
-use crate::browse::{Browse, SignOut};
-use crate::connect::{Connect, SignedIn};
+use crate::browse::{Account, Browse};
+use crate::connect::{Connect, Pick, SignedIn};
 use crate::session::{Session, Store};
 use crate::settings;
 use crate::theme::{self, size as ts};
@@ -17,7 +17,7 @@ use crate::ui;
 enum Screen {
     Connect {
         view: Entity<Connect>,
-        _signed_in: Subscription,
+        _done: [Subscription; 2],
     },
     Home(Box<Home>),
 }
@@ -61,10 +61,62 @@ impl Shell {
             work: Task::ready(()),
         };
         if let Some((session, client)) = this.store.load() {
-            this.screen = home_screen(session, client, true, Link::Checking, window, cx);
-            this.check(window, cx);
+            this.enter(session, client, window, cx);
         }
         this
+    }
+
+    /// The home of somebody who was signed in before.
+    fn enter(
+        &mut self,
+        session: Session,
+        client: Client,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let others = self.store.others();
+        self.screen = home_screen(session, client, true, Link::Checking, others, window, cx);
+        self.check(window, cx);
+    }
+
+    fn switch(&mut self, to: &Session, window: &mut Window, cx: &mut Context<Self>) {
+        self.work = Task::ready(());
+        match self.store.switch(to) {
+            Some((session, client)) => self.enter(session, client, window, cx),
+            None => {
+                self.store.leave(to);
+                self.screen = connect_screen(&self.store, self.ask, window, cx);
+                if let Screen::Connect { view, .. } = &self.screen {
+                    let words = "This computer has lost the sign-in.";
+                    view.update(cx, |v, cx| v.sign_in_again(to.server.clone(), words, cx));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn account(&mut self, what: &Account, window: &mut Window, cx: &mut Context<Self>) {
+        match what {
+            Account::SignOut => self.sign_out(window, cx),
+            Account::Switch(to) => self.switch(to, window, cx),
+            // Nobody is signed out: the list on that page leads back.
+            Account::Add => {
+                self.work = Task::ready(());
+                self.screen = connect_screen(&self.store, self.ask, window, cx);
+                cx.notify();
+            }
+            Account::Leave(who) => {
+                if let Some(client) = self.store.leave(who) {
+                    cx.background_executor()
+                        .spawn(async move { client.sign_out() })
+                        .detach();
+                }
+                if let Screen::Home(h) = &self.screen {
+                    let others = self.store.others();
+                    h.view.update(cx, |v, cx| v.set_others(others, cx));
+                }
+            }
+        }
     }
 
     /// The page is already on screen; this only finds out if the server
@@ -200,12 +252,14 @@ fn home_screen(
     client: Client,
     kept: bool,
     link: Link,
+    others: Vec<Session>,
     window: &mut Window,
     cx: &mut Context<Shell>,
 ) -> Screen {
     let view = cx.new(|cx| Browse::new(session.clone(), client.clone(), window, cx));
-    let out = cx.subscribe_in(&view, window, |this, _, _: &SignOut, w, cx| {
-        this.sign_out(w, cx)
+    view.update(cx, |v, cx| v.set_others(others, cx));
+    let out = cx.subscribe_in(&view, window, |this, _, e: &Account, w, cx| {
+        this.account(e, w, cx)
     });
     Screen::Home(Box::new(Home {
         session,
@@ -226,12 +280,16 @@ fn connect_screen(
     let view = cx.new(|cx| Connect::new(store.clone(), ask, window, cx));
     let signed_in = cx.subscribe_in(&view, window, |this, _, e: &SignedIn, window, cx| {
         let (s, c) = (e.session.clone(), e.client.clone());
-        this.screen = home_screen(s, c, e.kept, Link::Good, window, cx);
+        let others = this.store.others();
+        this.screen = home_screen(s, c, e.kept, Link::Good, others, window, cx);
         cx.notify();
+    });
+    let picked = cx.subscribe_in(&view, window, |this, _, e: &Pick, window, cx| {
+        this.switch(&e.0, window, cx)
     });
     Screen::Connect {
         view,
-        _signed_in: signed_in,
+        _done: [signed_in, picked],
     }
 }
 

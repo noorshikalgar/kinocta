@@ -16,6 +16,9 @@ pub struct State {
     pub broken: bool,
     /// Makes no smaller copies.
     pub no_smaller: bool,
+    pub name: &'static str,
+    /// What the computer that signed in last called itself.
+    pub device: String,
     code: Option<(String, String, bool)>,
     token: Option<String>,
     count: u32,
@@ -45,6 +48,8 @@ impl Fake {
             quick_connect: true,
             broken: false,
             no_smaller: false,
+            name: "attic",
+            device: String::new(),
             code: None,
             token: None,
             count: 0,
@@ -70,7 +75,7 @@ impl Fake {
     pub fn answer_search(&self) {
         let socket = std::net::UdpSocket::bind(self.address).expect("fake search port");
         let answer = format!(
-            r#"{{"Address":"http://{}","Id":"s1","Name":"attic"}}"#,
+            r#"{{"Address":"http://{}","Id":"id of attic","Name":"attic"}}"#,
             self.address
         );
         std::thread::spawn(move || loop {
@@ -152,12 +157,16 @@ impl State {
             )
         };
         let user = r#"{"Id":"u1","Name":"test"}"#;
+        if path.starts_with("/Users/Authenticate") {
+            let device = auth.split("DeviceId=\"").nth(1).unwrap_or_default();
+            self.device = device.split('"').next().unwrap_or_default().into();
+        }
         match path {
             "/System/Info/Public" => (
                 200,
                 format!(
-                    r#"{{"ServerName":"attic","Version":"12.4.0","Id":"s1","StartupWizardCompleted":{}}}"#,
-                    self.set_up
+                    r#"{{"ServerName":"{0}","Version":"12.4.0","Id":"id of {0}","StartupWizardCompleted":{1}}}"#,
+                    self.name, self.set_up
                 ),
             ),
             "/QuickConnect/Enabled" => (200, self.quick_connect.to_string()),

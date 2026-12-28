@@ -27,6 +27,9 @@ pub struct SignedIn {
     pub kept: bool,
 }
 
+/// Somebody who is signed in here already was chosen.
+pub struct Pick(pub Session);
+
 enum Step {
     Address,
     Code(Code),
@@ -58,6 +61,9 @@ enum CodeState {
 pub struct Connect {
     store: Store,
     ask: Option<SocketAddr>,
+    /// Signed in on this computer already.
+    people: Vec<Session>,
+    device: String,
     step: Step,
     address: Entity<InputState>,
     name: Entity<InputState>,
@@ -77,6 +83,7 @@ pub struct Connect {
 }
 
 impl EventEmitter<SignedIn> for Connect {}
+impl EventEmitter<Pick> for Connect {}
 
 impl Connect {
     pub fn new(
@@ -113,8 +120,11 @@ impl Connect {
                 this.send_password(window, cx);
             }
         });
-        let last = store.last_server();
+        let people = store.people();
+        let last = store.last_server().filter(|_| people.is_empty());
         let mut this = Self {
+            people,
+            device: store.next_device(),
             store,
             ask,
             step: Step::Address,
@@ -201,7 +211,7 @@ impl Connect {
     }
 
     fn ask_code(&mut self, server: Server, renewed: bool, cx: &mut Context<Self>) {
-        let client = Client::new(&server.url, &self.store.device_id(), None);
+        let client = Client::new(&server.url, &self.device(), None);
         self.step = Step::Code(Code {
             server,
             state: CodeState::Asking,
@@ -291,6 +301,13 @@ impl Connect {
         }
     }
 
+    fn device(&self) -> String {
+        match self.device.is_empty() {
+            true => self.store.device_id(),
+            false => self.device.clone(),
+        }
+    }
+
     fn signed_in(
         &mut self,
         server: Server,
@@ -298,9 +315,20 @@ impl Connect {
         user: api::User,
         cx: &mut Context<Self>,
     ) {
-        let session = Session { server, user };
+        let session = Session {
+            server,
+            user,
+            device: self.device.clone(),
+        };
+        // The same person again: the new sign-in takes the place of the old.
+        let old = self.store.client(&session);
         let kept = self.store.save(&session, &token);
-        let client = Client::new(&session.server.url, &self.store.device_id(), Some(token));
+        if let Some(old) = old.filter(|_| kept) {
+            cx.background_executor()
+                .spawn(async move { old.sign_out() })
+                .detach();
+        }
+        let client = Client::new(&session.server.url, &self.device(), Some(token));
         cx.emit(SignedIn {
             session,
             client,
@@ -324,6 +352,7 @@ impl Connect {
     fn send_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.name.read(cx).value().trim().to_owned();
         let password = self.password.read(cx).value().to_string();
+        let device = self.device();
         let Step::Typed(t) = &mut self.step else {
             return;
         };
@@ -336,7 +365,7 @@ impl Connect {
             return self.name.update(cx, |n, cx| n.focus(window, cx));
         }
         (t.sending, t.error) = (true, None);
-        let client = Client::new(&t.server.url, &self.store.device_id(), None);
+        let client = Client::new(&t.server.url, &device, None);
         self.work = cx.spawn_in(window, async move |this, cx| {
             let r = cx
                 .background_executor()
@@ -402,6 +431,9 @@ impl Connect {
                 t.server.name,
                 t.error.clone().unwrap_or_default()
             ),
+            Step::Address if !self.people.is_empty() && self.error.is_none() => {
+                format!("{} signed in, address", self.people.len())
+            }
             Step::Address => match &self.error {
                 Some(e) => format!("address: {e}"),
                 None => "address".into(),
@@ -456,7 +488,31 @@ impl Connect {
         });
         v_flex()
             .w_full()
-            .child(ui::title("Connect to your server"))
+            .child(ui::title(match self.people.is_empty() {
+                true => "Connect to your server",
+                false => "Who is watching?",
+            }))
+            .when(!self.people.is_empty(), |d| {
+                let rows = self.people.iter().enumerate();
+                d.child(
+                    div()
+                        .mt_6()
+                        .mb_2()
+                        .text_color(theme::text_2())
+                        .child("Signed in on this computer"),
+                )
+                .child(v_flex().w_full().gap_2().children(rows.map(|(i, s)| {
+                    let to = s.clone();
+                    self.row(
+                        ("person", i),
+                        "circle-user-round",
+                        &s.user.name,
+                        &s.server.name,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(Pick(to.clone()))))
+                })))
+            })
             .child(
                 div()
                     .mt_6()
@@ -501,58 +557,69 @@ impl Connect {
                         .map(|e| ui::line("triangle-alert", theme::bad(), e)),
                 ),
             )
-            .child(
-                h_flex()
-                    .mt_2()
-                    .gap_3()
-                    .text_color(theme::text_2())
-                    .child(
-                        div().flex_1().min_w_0().child(
+            .when(self.people.is_empty(), |d| {
+                d.child(
+                    h_flex()
+                        .mt_2()
+                        .gap_3()
+                        .text_color(theme::text_2())
+                        .child(div().flex_1().min_w_0().child(
                             "No server yet? Jellyfin is free and runs on your own computer.",
+                        ))
+                        .child(
+                            ui::quiet("jellyfin", cx)
+                                .h(px(36.))
+                                .px(px(14.))
+                                .flex_shrink_0()
+                                .icon(ui::icon("external-link"))
+                                .label("Get Jellyfin")
+                                .on_click(|_, _, cx| cx.open_url("https://jellyfin.org/downloads")),
                         ),
-                    )
-                    .child(
-                        ui::quiet("jellyfin", cx)
-                            .h(px(36.))
-                            .px(px(14.))
-                            .flex_shrink_0()
-                            .icon(ui::icon("external-link"))
-                            .label("Get Jellyfin")
-                            .on_click(|_, _, cx| cx.open_url("https://jellyfin.org/downloads")),
-                    ),
-            )
+                )
+            })
     }
 
     fn found_row(&self, i: usize, f: &Found, cx: &mut Context<Self>) -> Button {
         let address = f.address.clone();
-        ui::quiet(("found", i), cx)
+        self.row(("found", i), "server", &f.name, f.short(), cx)
+            .on_click(cx.listener(move |this, _, _, cx| this.connect(address.clone(), cx)))
+    }
+
+    fn row(
+        &self,
+        id: (&'static str, usize),
+        icon: &str,
+        name: &str,
+        more: &str,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        ui::quiet(id, cx)
             .w_full()
             .h(px(64.))
             .px_4()
             .rounded(px(12.))
             .disabled(self.connecting)
-            .accessibility_label(format!("Connect to {}, {}", f.name, f.short()))
+            .accessibility_label(format!("{name}, {more}"))
             .child(
                 h_flex()
                     .w_full()
                     .gap_3()
-                    .child(ui::icon("server").size(px(20.)))
+                    .child(ui::icon(icon).size(px(20.)))
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
                             .items_start()
-                            .child(div().max_w_full().truncate().child(f.name.clone()))
+                            .child(div().max_w_full().truncate().child(name.to_owned()))
                             .child(
                                 div()
                                     .font_weight(FontWeight::NORMAL)
                                     .text_color(theme::text_2())
-                                    .child(f.short().to_owned()),
+                                    .child(more.to_owned()),
                             ),
                     )
                     .child(ui::icon("chevron-right").size(px(20.))),
             )
-            .on_click(cx.listener(move |this, _, _, cx| this.connect(address.clone(), cx)))
     }
 
     fn typed_step(&self, t: &Typed, cx: &mut Context<Self>) -> Div {

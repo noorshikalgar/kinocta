@@ -7,6 +7,7 @@ pictures. Listens on this computer only and signs everybody in.
 `<folder>/film.mkv`, if it is there, is what every film and episode plays.
 """
 import io, json, os, pathlib, re, subprocess, sys, threading, time, urllib.parse
+PLACE = os.environ.get("PLACE", "Living room")
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE, PORT = pathlib.Path(sys.argv[1]), int(sys.argv[2])
@@ -134,7 +135,7 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         u = urllib.parse.urlsplit(self.path); p, q = u.path, {k.lower(): v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
         items = lambda l: self.send({"Items": l})
-        me = {"Id": "u1", "Name": "Sam"}
+        me = {"Id": "u1", "Name": os.environ.get("PERSON", "Sam")}
         if m := re.match(r"/Items/([^/]+)/Images/(\w+)", p):
             id, kind = m[1], m[2]; key = id.split("-")[1] if "-" in id else id
             if id.startswith("p"): name = f"face-{id[1:]}"
@@ -157,7 +158,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(f"#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{PART}\n#EXT-X-MEDIA-SEQUENCE:0\n{each}#EXT-X-ENDLIST\n".encode(), "application/x-mpegURL")
         if m := re.search(r"/hls1/main/(\d+)\.ts", p): return self.send(part(int(m[1]), int(q["wide"]), int(q["rate"]), int(q["sound"])), "video/mp2t")
         if p.startswith("/Videos/"): return self.file(HERE / "film.mkv")
-        if p == "/System/Info/Public": return self.send({"ServerName": "Living room", "Version": "10.11.0", "Id": "demo", "StartupWizardCompleted": True})
+        if p == "/System/Info/Public": return self.send({"ServerName": PLACE, "Version": "10.11.0", "Id": "demo " + PLACE, "StartupWizardCompleted": True})
         if p == "/QuickConnect/Enabled": return self.send(True)
         if p.startswith("/QuickConnect/"): return self.send({"Authenticated": p.endswith("Connect") and os.environ.get("CODE") != "wait", "Secret": "x", "Code": "482917"})
         if p.startswith("/Users/Authenticate"): return self.send({"AccessToken": "demo", "User": me})

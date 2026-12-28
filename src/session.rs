@@ -12,6 +12,17 @@ use crate::settings::Settings;
 pub struct Session {
     pub server: Server,
     pub user: User,
+    /// The name of this computer for this sign-in. A server may end one
+    /// sign-in when another starts under the same name. Empty: the first one,
+    /// which uses the name in the file.
+    #[serde(default)]
+    pub device: String,
+}
+
+impl Session {
+    pub fn same(&self, other: &Self) -> bool {
+        self.user.id == other.user.id && self.server.id == other.server.id
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -20,9 +31,21 @@ struct File {
     #[serde(default)]
     device_id: String,
     session: Option<Session>,
+    /// Signed in too, but not the one in use.
+    #[serde(default)]
+    others: Vec<Session>,
     /// Where to sign in again after signing out.
     #[serde(default)]
     last: Option<Server>,
+}
+
+impl File {
+    fn put_in_use(&mut self, s: Session) {
+        self.others.retain(|o| !o.same(&s));
+        if let Some(old) = self.session.replace(s.clone()).filter(|o| !o.same(&s)) {
+            self.others.insert(0, old);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -79,6 +102,9 @@ impl Store {
     /// Leaves nothing of the sign-in on this computer.
     pub fn erase(&self) {
         self.forget();
+        for s in self.others() {
+            self.leave(&s);
+        }
         let _ = std::fs::remove_file(self.settings_path());
         if std::fs::remove_file(self.path()).is_ok() {
             // Both only when empty: the folder, and the app's folder above it.
@@ -148,16 +174,67 @@ impl Store {
     /// The saved session and its client, if both halves are there.
     pub fn load(&self) -> Option<(Session, Client)> {
         let session = self.read().session?;
-        let token = self.token(&session).ok()?.get_password().ok()?;
-        let client = Client::new(&session.server.url, &self.device_id(), Some(token));
+        let client = self.client(&session)?;
         Some((session, client))
+    }
+
+    /// For somebody who is signed in on this computer.
+    pub fn client(&self, s: &Session) -> Option<Client> {
+        let token = self.token(s).ok()?.get_password().ok()?;
+        let device = match s.device.is_empty() {
+            true => self.device_id(),
+            false => s.device.clone(),
+        };
+        Some(Client::new(&s.server.url, &device, Some(token)))
+    }
+
+    /// Everybody signed in here who is not the one in use.
+    pub fn others(&self) -> Vec<Session> {
+        self.read().others
+    }
+
+    /// The one in use first.
+    pub fn people(&self) -> Vec<Session> {
+        let f = self.read();
+        f.session.into_iter().chain(f.others).collect()
+    }
+
+    /// The name of this computer for the next sign-in.
+    pub fn next_device(&self) -> String {
+        match self.people().is_empty() {
+            true => String::new(),
+            false => uuid::Uuid::new_v4().to_string(),
+        }
+    }
+
+    /// Puts somebody who is already signed in in use.
+    pub fn switch(&self, to: &Session) -> Option<(Session, Client)> {
+        let client = self.client(to)?;
+        let mut f = self.read();
+        f.put_in_use(to.clone());
+        // Not kept: it still works until the app closes.
+        let _ = self.write(&f);
+        Some((to.clone(), client))
+    }
+
+    /// Takes one of the others off this computer. The client can still tell
+    /// the server.
+    pub fn leave(&self, s: &Session) -> Option<Client> {
+        let client = self.client(s);
+        let mut f = self.read();
+        f.others.retain(|o| !o.same(s));
+        if let Ok(e) = self.token(s) {
+            let _ = e.delete_credential();
+        }
+        let _ = self.write(&f);
+        client
     }
 
     /// False when this computer could not keep it: the person is signed in,
     /// but only until the app closes.
     pub fn save(&self, session: &Session, token: &str) -> bool {
         let mut f = self.read();
-        f.session = Some(session.clone());
+        f.put_in_use(session.clone());
         self.token(session)
             .and_then(|e| e.set_password(token).and_then(|_| e.get_password()))
             // A full password store says yes and keeps nothing: look again.
@@ -238,7 +315,45 @@ mod tests {
                 id: "u1".into(),
                 name: "test".into(),
             },
+            device: String::new(),
         }
+    }
+
+    #[test]
+    fn several_people() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("p"));
+        assert_eq!(store.next_device(), "", "the first uses the old name");
+        let a = someone();
+        assert!(store.save(&a, "secret-a"));
+        let mut b = someone();
+        b.user.id = "u2".into();
+        b.device = store.next_device();
+        assert!(!b.device.is_empty());
+        assert!(store.save(&b, "secret-b"));
+        assert_eq!(store.people(), [b.clone(), a.clone()]);
+
+        // Signing in again does not make a second one.
+        assert!(store.save(&b, "secret-c"));
+        assert_eq!(store.people().len(), 2);
+        assert_ne!(
+            store.client(&a).unwrap().device_id,
+            store.client(&b).unwrap().device_id
+        );
+
+        assert_eq!(store.switch(&a).unwrap().0, a);
+        assert_eq!(store.load().unwrap().0, a);
+        store.forget();
+        assert!(store.load().is_none());
+        assert_eq!(store.people(), [b.clone()], "the other one stays");
+        assert!(store.switch(&a).is_none(), "gone is gone");
+        assert!(store.leave(&b).is_some());
+        assert!(store.people().is_empty() && store.client(&b).is_none());
+
+        assert!(store.save(&a, "secret-a") && store.save(&b, "secret-b"));
+        store.erase();
+        assert!(store.client(&a).is_none() && store.client(&b).is_none());
+        assert!(!dir.path().join("p").exists());
     }
 
     #[test]

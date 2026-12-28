@@ -34,7 +34,13 @@ const POSTER: (f32, f32) = (150., 225.);
 const STILL: (f32, f32) = (256., 144.);
 const EPISODE: f32 = 116.;
 
-pub struct SignOut;
+/// What somebody wants with the sign-ins of this computer.
+pub enum Account {
+    SignOut,
+    Switch(Session),
+    Add,
+    Leave(Session),
+}
 
 enum Load<T> {
     Wait,
@@ -176,6 +182,8 @@ struct Detail {
 pub struct Browse {
     library: Library,
     session: Session,
+    /// Signed in on this computer too.
+    others: Vec<Session>,
     pictures: Entity<Pictures>,
     page: Page,
     back: Vec<Page>,
@@ -216,7 +224,7 @@ pub struct Browse {
     _watch: Vec<Subscription>,
 }
 
-impl EventEmitter<SignOut> for Browse {}
+impl EventEmitter<Account> for Browse {}
 
 impl Browse {
     pub fn new(
@@ -255,6 +263,7 @@ impl Browse {
                 user: session.user.id.clone(),
             },
             session,
+            others: vec![],
             pictures,
             page: Page::Home,
             back: vec![],
@@ -929,6 +938,39 @@ impl Browse {
         cx.stop_propagation();
     }
 
+    pub fn set_others(&mut self, others: Vec<Session>, cx: &mut Context<Self>) {
+        self.others = others;
+        cx.notify();
+    }
+
+    /// Who is watching, from which server, and everybody else signed in here.
+    fn people(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let words = |s: &Session| format!("{}, {}", s.user.name, s.server.name);
+        let now = words(&self.session);
+        let others: Vec<_> = self.others.iter().map(|s| (words(s), s.clone())).collect();
+        let this = cx.entity().downgrade();
+        ui::round("people", "circle-user-round", &now, cx).dropdown_menu(move |mut m, _, _| {
+            m = m.min_w(px(220.));
+            if others.len() > 8 {
+                m = m.max_h(px(420.)).scrollable(true);
+            }
+            m = m.item(PopupMenuItem::new(now.clone()).checked(true));
+            for (words, s) in &others {
+                let (this, s) = (this.clone(), s.clone());
+                m = m.item(PopupMenuItem::new(words.clone()).on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |_, cx| cx.emit(Account::Switch(s.clone())));
+                }));
+            }
+            let this = this.clone();
+            m.separator()
+                .item(
+                    PopupMenuItem::new("Add a server or person").on_click(move |_, _, cx| {
+                        let _ = this.update(cx, |_, cx| cx.emit(Account::Add));
+                    }),
+                )
+        })
+    }
+
     fn rest_on(&mut self, item: &Item, on: bool, cx: &mut Context<Self>) {
         if !on || self.page != Page::Home {
             self.dwell = Task::ready(());
@@ -982,6 +1024,7 @@ impl Browse {
                     .disabled(self.page == Page::Settings)
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx)))
             })
+            .child(self.people(cx))
             .child({
                 let (icon, tip) = match &self.update {
                     Update::Ready(v) => {
@@ -2349,13 +2392,43 @@ impl Browse {
                 ui::quiet("sign-out", cx)
                     .icon(ui::icon("log-out"))
                     .label("Sign out")
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SignOut)))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Account::SignOut)))
+                    .into_any_element(),
+            ))
+            .children(self.others.iter().enumerate().map(|(i, o)| {
+                let (to, who) = (o.clone(), o.clone());
+                line(
+                    o.user.name.clone().into(),
+                    format!("{}, {}", o.server.name, o.server.url).into(),
+                    h_flex()
+                        .gap_2()
+                        .child(ui::quiet(("switch-to", i), cx).label("Switch").on_click(
+                            cx.listener(move |_, _, _, cx| cx.emit(Account::Switch(to.clone()))),
+                        ))
+                        .child(
+                            ui::quiet(("leave", i), cx)
+                                .icon(ui::icon("log-out"))
+                                .label("Sign out")
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(Account::Leave(who.clone()))
+                                })),
+                        )
+                        .into_any_element(),
+                )
+            }))
+            .child(line(
+                "Another server or person".into(),
+                "Everybody stays signed in. Switch at the top of the window.".into(),
+                ui::quiet("add", cx)
+                    .icon(ui::icon("plus"))
+                    .label("Add")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Account::Add)))
                     .into_any_element(),
             ))
             .child(
                 div()
                     .text_color(theme::text_2())
-                    .child("Only your sign-in and these settings are kept on this computer."),
+                    .child("Only the sign-ins and these settings are kept on this computer."),
             )
             .child(part("About"))
             .child(self.about(cx))
