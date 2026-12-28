@@ -4,6 +4,8 @@
 use std::ffi::{c_char, c_double, c_int, c_void, CStr, CString};
 use std::path::PathBuf;
 
+use crate::details::{self, join};
+
 /// What happened since the last look.
 #[derive(Debug, PartialEq)]
 pub enum Event {
@@ -285,13 +287,7 @@ impl Mpv {
     pub fn facts(&self) -> Vec<(&'static str, String)> {
         let g = |k: &str| self.get(k).filter(|v| !v.is_empty());
         let n = |k: &str| g(k).and_then(|v| v.parse::<f64>().ok());
-        let rate = |k: &str| {
-            n(k).filter(|b| *b > 0.).map(|b| match b {
-                b if b >= 1e6 => format!("{:.1} Mbit/s", b / 1e6),
-                b => format!("{:.0} kbit/s", b / 1e3),
-            })
-        };
-        let join = |l: Vec<Option<String>>| l.into_iter().flatten().collect::<Vec<_>>().join(", ");
+        let rate = |k: &str| n(k).filter(|b| *b > 0.).map(details::rate);
         let dolby = g("video-params/colormatrix").is_some_and(|m| m == "dolbyvision");
         let light = g("video-params/gamma").map(|g| match g.as_str() {
             _ if dolby => "Dolby Vision".to_owned(),
@@ -300,6 +296,13 @@ impl Mpv {
             _ => "SDR".into(),
         });
         let l = vec![
+            (
+                "How",
+                match g("file-format").as_deref() {
+                    Some("hls") => "Transcoding: a smaller copy, over HLS".into(),
+                    _ => "Direct play: the original file".into(),
+                },
+            ),
             (
                 "Picture",
                 join(vec![
@@ -313,17 +316,27 @@ impl Mpv {
                 "Video",
                 join(vec![
                     g("video-format").map(|c| codec(&c)),
-                    n("container-fps").map(|f| {
-                        let s = format!("{f:.2}");
-                        format!("{} fps", s.trim_end_matches('0').trim_end_matches('.'))
-                    }),
+                    n("container-fps").map(details::frames),
                     rate("video-bitrate"),
+                ]),
+            ),
+            (
+                "On screen",
+                join(vec![
+                    g("osd-width")
+                        .zip(g("osd-height"))
+                        .map(|(w, h)| format!("{w} × {h}")),
+                    g("video-target-params/gamma").map(|g| match g.as_str() {
+                        "pq" | "hlg" => "HDR signal".into(),
+                        _ => "SDR signal".into(),
+                    }),
+                    n("display-fps").map(|f| format!("{f:.0} Hz")),
                 ]),
             ),
             (
                 "Decoded by",
                 match g("hwdec-current").filter(|h| h != "no") {
-                    Some(_) => "Graphics card".into(),
+                    Some(h) => format!("Graphics card ({h})"),
                     None => "Processor".into(),
                 },
             ),
@@ -332,6 +345,7 @@ impl Mpv {
                 join(vec![
                     g("audio-codec-name").map(|c| codec(&c)),
                     n("audio-params/channel-count").map(|c| channels(c as u32)),
+                    n("audio-params/samplerate").map(|r| format!("{} kHz", r / 1e3)),
                     rate("audio-bitrate"),
                 ]),
             ),
@@ -342,23 +356,33 @@ impl Mpv {
                     s => format!("{:.0} min", s / 60.),
                 }),
             ),
-            ("Frames lost", g("frame-drop-count").unwrap_or_default()),
             (
-                "File",
-                match g("file-format").as_deref() {
-                    Some("hls") => "Smaller copy from your server".into(),
-                    _ => join(vec![
-                        g("file-format").map(|f| match f.as_str() {
-                            f if f.contains("matroska") => "MKV".to_owned(),
-                            f if f.contains("mp4") => "MP4".into(),
-                            f => f.to_uppercase(),
-                        }),
-                        n("file-size").map(|s| format!("{:.1} GB", s / 1e9)),
-                    ]),
+                "Arriving at",
+                // Nothing arrives when enough is loaded.
+                n("cache-speed").map_or(String::new(), |b| match b {
+                    b if b < 1e3 => "Enough is loaded".into(),
+                    b => details::rate(b * 8.),
+                }),
+            ),
+            (
+                "Frames lost",
+                match (n("frame-drop-count"), n("decoder-frame-drop-count")) {
+                    (Some(a), Some(b)) if b > 0. => {
+                        format!("{a} on screen, {b} while decoding")
+                    }
+                    (a, _) => a.map_or(String::new(), |a| a.to_string()),
                 },
+            ),
+            (
+                "Sound is off by",
+                n("avsync").map_or(String::new(), |s| format!("{:.0} ms", s.abs() * 1e3)),
             ),
         ];
         l.into_iter().filter(|f| !f.1.is_empty()).collect()
+    }
+
+    pub fn version(&self) -> Option<String> {
+        self.get("mpv-version")
     }
 
     /// Everything that happened, without waiting.
@@ -424,7 +448,7 @@ impl Drop for Mpv {
     }
 }
 
-fn channels(n: u32) -> String {
+pub fn channels(n: u32) -> String {
     match n {
         1 => "mono".into(),
         2 => "stereo".into(),
@@ -434,7 +458,7 @@ fn channels(n: u32) -> String {
     }
 }
 
-fn codec(name: &str) -> String {
+pub fn codec(name: &str) -> String {
     match name {
         "hevc" => "H.265".into(),
         "h264" => "H.264".into(),

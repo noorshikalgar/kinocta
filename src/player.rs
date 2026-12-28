@@ -12,6 +12,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::api::{Error, Result};
+use crate::details::{self, Facts};
 use crate::library::{Beside, Choice, Item, Library, Playable, Shape, Smaller, Strip, QUALITIES};
 use crate::media;
 use crate::motion::{Motion, QUICK};
@@ -62,6 +63,9 @@ pub struct Closed(pub Vec<(String, f64, bool)>);
 
 type Report = (&'static str, String, String, Option<String>, f64, bool);
 
+/// How often the open details ask the server about its work.
+const ASK_WORK: Duration = Duration::from_secs(3);
+
 pub struct Player {
     library: Library,
     pictures: Entity<Pictures>,
@@ -108,8 +112,15 @@ pub struct Player {
     smaller: Option<Smaller>,
     subtitle_size: i32,
     subtitle_delay: i32,
-    facts: Vec<(&'static str, String)>,
+    facts: Facts,
     facts_at: Instant,
+    /// What the server says about the file, and about the copy it makes.
+    file: serde_json::Value,
+    work: Option<serde_json::Value>,
+    server: Option<String>,
+    asking: Task<()>,
+    asked_at: Option<Instant>,
+    copied: bool,
     keep_credits: bool,
     seen: Vec<(String, f64, bool)>,
     reports: mpsc::Sender<Report>,
@@ -277,6 +288,12 @@ impl Player {
             subtitle_delay: 0,
             facts: vec![],
             facts_at: Instant::now(),
+            file: serde_json::Value::Null,
+            work: None,
+            server: None,
+            asking: Task::ready(()),
+            asked_at: None,
+            copied: false,
             keep_credits: false,
             seen: vec![],
             reports,
@@ -367,6 +384,8 @@ impl Player {
         let (library, id) = (self.library.clone(), self.item().id.clone());
         let (whole, quality, carry) = (self.whole(), self.quality, self.carry.clone());
         self.smaller = None;
+        self.file = serde_json::Value::Null;
+        (self.work, self.asked_at) = (None, None);
         (self.fetching, self.lost) = (None, None);
         self.opening = cx.spawn(async move |this, cx| {
             let r = cx
@@ -423,6 +442,7 @@ impl Player {
                 self.source = p.source;
                 self.strip = p.strip;
                 self.smaller = p.smaller;
+                self.file = p.file;
                 self.subtitles = p.subtitles;
             }
             (Err(Error::NoSmaller), _) => {
@@ -645,7 +665,7 @@ impl Player {
             self.moved = (Instant::now(), mouse);
         }
         if self.panel == Some(Panel::Info) && self.facts_at.elapsed() > Duration::from_secs(1) {
-            self.read_facts();
+            self.read_facts(cx);
             changed = true;
         }
         let bars = if self.resting() { 0. } else { 1. };
@@ -748,9 +768,60 @@ impl Player {
         self.bars.go(1., QUICK);
     }
 
-    fn read_facts(&mut self) {
-        self.facts = self.engine.as_ref().map_or(vec![], Mpv::facts);
+    fn read_facts(&mut self, cx: &mut Context<Self>) {
+        self.facts = match self.state {
+            State::Playing => self.engine.as_ref().map_or(vec![], Mpv::facts),
+            _ => vec![],
+        };
         self.facts_at = Instant::now();
+        let copy = self.smaller.is_some();
+        let old = self.asked_at.is_none_or(|t| t.elapsed() > ASK_WORK);
+        if !old || !(copy || self.server.is_none()) {
+            return;
+        }
+        self.asked_at = Some(Instant::now());
+        let (library, known) = (self.library.clone(), self.server.clone());
+        self.asking = cx.spawn(async move |this, cx| {
+            let r = cx
+                .background_executor()
+                .spawn(async move {
+                    let work = if copy { library.work() } else { None };
+                    (work, known.or_else(|| library.server_version()))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.server = r.1;
+                // Finished or not heard: the last words stay.
+                if r.0.is_some() && this.smaller.is_some() {
+                    this.work = r.0;
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// Everything the details panel shows, in parts.
+    fn details(&self) -> Vec<(&'static str, Facts)> {
+        let mut l = vec![("Now playing", self.facts.clone())];
+        if let Some(s) = &self.smaller {
+            let chosen = QUALITIES.get(self.quality).map_or("", |q| q.name);
+            let mut work = vec![("Chosen", chosen.to_owned())];
+            work.extend(
+                self.work
+                    .as_ref()
+                    .map_or(vec![], |w| details::work(w, &self.file)),
+            );
+            work.push(("Session", s.session.clone()));
+            l.push(("Transcoding on the server", work));
+        }
+        l.push(("Original file", details::original(&self.file)));
+        let mut app = vec![("Kinocta", crate::VERSION.to_owned())];
+        app.extend(self.server.clone().map(|v| ("Jellyfin", v)));
+        let engine = self.engine.as_ref().and_then(Mpv::version);
+        app.extend(engine.map(|v| ("Engine", v)));
+        l.push(("Versions", app));
+        l.retain(|p| !p.1.is_empty());
+        l
     }
 
     fn read_tracks(&self) -> Vec<Track> {
@@ -890,7 +961,10 @@ impl Player {
             Panel::Episodes => self.list.scroll_to_item(self.at, ScrollStrategy::Center),
             Panel::Audio | Panel::Subtitles => self.tracks = self.read_tracks(),
             Panel::Quality => {}
-            Panel::Info => self.read_facts(),
+            Panel::Info => {
+                self.copied = false;
+                self.read_facts(cx)
+            }
         }
         cx.notify();
     }
@@ -1485,10 +1559,10 @@ impl Player {
         let card = floating("popup", v)
             .right(px(16.))
             .bottom(px(self.above() - 16. * (1. - v)))
-            .w(px(wide.min(if self.drawn == Panel::Episodes {
-                400.
-            } else {
-                340.
+            .w(px(wide.min(match self.drawn {
+                Panel::Episodes => 400.,
+                Panel::Info => 440.,
+                _ => 340.,
             })))
             .max_h(px(room.clamp(160., 560.)))
             .child(
@@ -1518,7 +1592,7 @@ impl Player {
                     d.child(self.subtitle_look(cx))
                 }),
             Panel::Quality => card.child(self.qualities(cx)),
-            Panel::Info => card.child(self.info()),
+            Panel::Info => card.child(self.info(cx)),
         })
     }
 
@@ -1757,27 +1831,82 @@ impl Player {
         );
     }
 
-    fn info(&self) -> Div {
-        v_flex()
-            .px_4()
-            .pb_4()
-            .gap_2()
-            .when(self.facts.is_empty(), |d| {
-                d.text_color(theme::text_2()).child("Nothing is playing.")
+    fn info(&self, cx: &mut Context<Self>) -> Div {
+        let parts = self.details();
+        let all = parts
+            .iter()
+            .map(|(part, l)| {
+                let l: Vec<_> = l
+                    .iter()
+                    .map(|(k, v)| format!("{k}: {}", v.replace('\n', "; ")))
+                    .collect();
+                format!("{part}\n{}", l.join("\n"))
             })
-            .children(self.facts.iter().map(|(what, value)| {
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let list = v_flex()
+            .id("details")
+            .max_h_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.choices)
+            .px_4()
+            .pb_3()
+            .gap_2()
+            .children(parts.into_iter().enumerate().flat_map(|(i, (part, l))| {
+                let head = div()
+                    .when(i > 0, |d| d.mt_4())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(part);
+                let rows = l.into_iter().map(|(what, value)| {
+                    h_flex()
+                        .items_start()
+                        .gap_3()
+                        .child(
+                            div()
+                                .w(px(112.))
+                                .flex_shrink_0()
+                                .text_color(theme::text_2())
+                                .child(what),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .children(value.lines().map(|l| div().child(l.to_owned()))),
+                        )
+                });
+                std::iter::once(head).chain(rows).collect::<Vec<_>>()
+            }));
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(list)
+                    .vertical_scrollbar(&self.choices),
+            )
+            .child(
                 h_flex()
-                    .items_start()
-                    .gap_3()
+                    .p_3()
+                    .flex_shrink_0()
+                    .border_t_1()
+                    .border_color(theme::glass())
                     .child(
-                        div()
-                            .w(px(104.))
-                            .flex_shrink_0()
-                            .text_color(theme::text_2())
-                            .child(*what),
-                    )
-                    .child(div().flex_1().min_w_0().child(value.clone()))
-            }))
+                        ui::quiet("copy-details", cx)
+                            .h(px(36.))
+                            .w(px(128.))
+                            .icon(ui::icon(if self.copied { "check" } else { "copy" }))
+                            .label(if self.copied { "Copied" } else { "Copy all" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(all.clone()));
+                                this.copied = true;
+                                cx.notify();
+                            })),
+                    ),
+            )
     }
 
     fn choose(&mut self, audio: bool, id: Option<i64>, cx: &mut Context<Self>) {

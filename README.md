@@ -30,6 +30,7 @@ Kinocta plays films and shows from your own [Jellyfin](https://jellyfin.org) ser
 
 - **Original quality.** The mpv engine plays your files as they are, with video decoding on the graphics card.
 - **HDR.** HDR10, HLG and Dolby Vision films. They are shown in HDR when it is on in Windows, and in normal colours when it is not.
+- **Playback details.** What is playing, what the server converts and why, and the original file. One button copies it all.
 - **Several servers and people.** Everybody stays signed in. Switch at the top of the window.
 - **Lower quality when you need it.** 1080p, 720p or 480p for a slow connection, made by your server while you watch.
 - **Pictures on the seek bar**, if your server has made them.

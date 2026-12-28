@@ -274,6 +274,25 @@ pub fn subtitled() {
     }
 }
 
+/// What the server tells about this computer right now. Only reads.
+pub fn session() {
+    let Some((_, client)) = Store::open().load() else {
+        println!("Sign in with the app first.");
+        return;
+    };
+    let path = format!("/Sessions?deviceId={}", client.device_id);
+    match client.get::<Vec<Value>>(&path) {
+        Ok(l) => {
+            println!("{} session(s) of this computer", l.len());
+            for s in &l {
+                println!("playing: {}", s["NowPlayingItem"].is_object());
+                println!("copy: {}", s["TranscodingInfo"]);
+            }
+        }
+        Err(e) => println!("{e:?}"),
+    }
+}
+
 /// Does the server make smaller copies, and has it seek pictures? Asks for the
 /// start of one film and stops the copy again. Reports no place in it.
 pub fn smaller() {

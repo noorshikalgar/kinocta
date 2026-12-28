@@ -287,6 +287,11 @@ impl State {
                     {"Type": "Subtitle", "Index": 4, "Codec": "PGSSUB", "IsTextSubtitleStream": false}]}]);
                 (200, f.to_string())
             }
+            "/Sessions" if query.contains("deviceId=") => (
+                200,
+                json!([{"Id": "other"}, {"TranscodingInfo": {"VideoCodec": "h264", "Framerate": 90.0}}])
+                    .to_string(),
+            ),
             "/Items/f2/PlaybackInfo" if self.no_smaller => {
                 (200, json!({"MediaSources": [{"Id": "f2"}], "PlaySessionId": "p1"}).to_string())
             }

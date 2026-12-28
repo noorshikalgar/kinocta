@@ -5,6 +5,7 @@
 mod api;
 mod browse;
 mod connect;
+mod details;
 mod discover;
 #[cfg(any(test, debug_assertions))]
 mod fake;
@@ -53,6 +54,10 @@ fn main() {
     #[cfg(debug_assertions)]
     if let Some(show) = std::env::args().skip_while(|a| a != "--tidy").nth(1) {
         return measure::tidy(&show);
+    }
+    #[cfg(debug_assertions)]
+    if std::env::args().any(|a| a == "--session") {
+        return measure::session();
     }
     #[cfg(debug_assertions)]
     if std::env::args().any(|a| a == "--smaller") {

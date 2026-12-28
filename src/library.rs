@@ -378,6 +378,8 @@ pub struct Playable {
     pub strip: Option<Strip>,
     /// Set when the server makes a smaller copy while we watch.
     pub smaller: Option<Smaller>,
+    /// All the server says about the file, for the details.
+    pub file: serde_json::Value,
 }
 
 /// A copy the server makes has one sound track. The others are only known by
@@ -500,6 +502,10 @@ impl Library {
     }
 
     pub fn item(&self, id: &str) -> Result<Item> {
+        self.item_as(id)
+    }
+
+    fn item_as<T: serde::de::DeserializeOwned>(&self, id: &str) -> Result<T> {
         self.client
             .get(&format!("/Items/{}?userId={}", escape(id), self.user))
     }
@@ -544,7 +550,9 @@ impl Library {
 
     /// `quality` is a place in `QUALITIES`.
     pub fn playable(&self, id: &str, quality: usize, want: &Choice) -> Result<Playable> {
-        let item = self.item(id)?;
+        let mut all: serde_json::Value = self.item_as(id)?;
+        let file = all["MediaSources"][0].clone();
+        let item: Item = serde_json::from_value(all.take()).map_err(|_| Error::NotJellyfin)?;
         let source = item.media_sources.first().cloned().unwrap_or_default();
         let sid = source.id.clone().unwrap_or_else(|| id.to_owned());
         let strip = item.strip(&sid);
@@ -593,8 +601,23 @@ impl Library {
             source: sid,
             subtitles,
             strip,
+            file,
             smaller: smaller.map(|s| s.1),
         })
+    }
+
+    /// How the server is doing with the copy we watch.
+    pub fn work(&self) -> Option<serde_json::Value> {
+        let path = format!("/Sessions?deviceId={}", escape(&self.client.device_id));
+        let l: Vec<serde_json::Value> = self.client.get(&path).ok()?;
+        l.into_iter()
+            .map(|mut s| s["TranscodingInfo"].take())
+            .find(|t| t.is_object())
+    }
+
+    pub fn server_version(&self) -> Option<String> {
+        let v: serde_json::Value = self.client.get("/System/Info/Public").ok()?;
+        v["Version"].as_str().map(str::to_owned)
     }
 
     /// Asks the server for a smaller copy, and gives its address.
