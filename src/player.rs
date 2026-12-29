@@ -59,7 +59,37 @@ enum Panel {
     Audio,
     Subtitles,
     Quality,
+    Pace,
     Info,
+}
+
+const SPEEDS: [f64; 6] = [0.75, 1., 1.25, 1.5, 1.75, 2.];
+/// Where 1 is in `SPEEDS`.
+const NORMAL: usize = 1;
+
+/// When to stop for somebody who falls asleep.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sleep {
+    Never,
+    /// When this episode is over.
+    Episode,
+    /// Then, and how many minutes were chosen.
+    At(Instant, u64),
+}
+
+impl Sleep {
+    /// Whole minutes until then, never 0.
+    fn minutes(self, now: Instant) -> Option<u64> {
+        match self {
+            Sleep::At(t, _) => Some(
+                t.saturating_duration_since(now)
+                    .as_secs()
+                    .div_ceil(60)
+                    .max(1),
+            ),
+            _ => None,
+        }
+    }
 }
 
 /// The player is done. What was seen, as (id, seconds, watched to the end).
@@ -116,6 +146,12 @@ pub struct Player {
     /// A place in `QUALITIES`.
     quality: usize,
     smaller: Option<Smaller>,
+    /// A place in `SPEEDS`. For this sitting, not kept.
+    speed: usize,
+    sleep: Sleep,
+    /// The timer has just stopped the film.
+    slept: bool,
+    minutes: Option<u64>,
     subtitle_size: i32,
     /// A choice the server has not heard of yet, and for what it is.
     unkept: Option<(String, Choice)>,
@@ -312,6 +348,10 @@ impl Player {
             lost: None,
             quality: settings::get(cx).quality,
             smaller: None,
+            speed: NORMAL,
+            sleep: Sleep::Never,
+            slept: false,
+            minutes: None,
             subtitle_size: settings::get(cx).subtitle_size,
             unkept: None,
             keeping: Task::ready(()),
@@ -738,7 +778,8 @@ impl Player {
                 }
                 Event::Ended => {
                     self.leave(true);
-                    if settings.play_next && self.next().is_some() {
+                    let sleep = self.sleep == Sleep::Episode;
+                    if settings.play_next && !sleep && self.next().is_some() {
                         self.at += 1;
                         self.open(0., cx);
                     } else {
@@ -762,6 +803,7 @@ impl Player {
                             self.pulse.go(0., Duration::from_millis(700));
                         }
                         self.paused = n != 0.;
+                        self.slept &= self.paused;
                         self.report("/Progress");
                     }
                     "mute" => self.muted = n != 0.,
@@ -792,6 +834,17 @@ impl Player {
             debug::say("Player", "Skipping the intro, as chosen in Settings");
             self.skip_intro();
         }
+        let asleep = matches!(self.sleep, Sleep::At(t, _) if t <= Instant::now());
+        if asleep && self.state == State::Playing {
+            debug::say("Player", "The sleep timer stopped the video");
+            self.sleep = Sleep::Never;
+            self.set("pause", "yes");
+            self.slept = true;
+            changed = true;
+        }
+        let minutes = self.sleep.minutes(Instant::now());
+        changed |= minutes != self.minutes;
+        self.minutes = minutes;
         // The button comes and goes with the time alone, also when the
         // controls are away and nothing else is drawn again.
         let in_intro = self.state == State::Playing && self.intro_end().is_some();
@@ -822,7 +875,7 @@ impl Player {
             changed = true;
         }
         let bars = if self.resting() { 0. } else { 1. };
-        let card = if self.next().is_some() && self.at_the_end() {
+        let card = if self.next().is_some() && self.sleep != Sleep::Episode && self.at_the_end() {
             1.
         } else {
             0.
@@ -1097,6 +1150,30 @@ impl Player {
         self.wake();
     }
 
+    fn set_speed(&mut self, n: usize, cx: &mut Context<Self>) {
+        self.speed = n.min(SPEEDS.len() - 1);
+        self.set("speed", &SPEEDS[self.speed].to_string());
+        cx.notify();
+    }
+
+    /// What is not as usual, in the middle of the controls.
+    fn status(&self) -> String {
+        if self.waiting {
+            return "Loading more of the film".into();
+        }
+        let mut l = vec![];
+        if self.speed != NORMAL {
+            l.push(format!("{}× speed", SPEEDS[self.speed]));
+        }
+        match self.sleep {
+            _ if self.slept => l.push("Stopped by the sleep timer".into()),
+            Sleep::Never => {}
+            Sleep::Episode => l.push("Stops after this episode".into()),
+            Sleep::At(..) => l.extend(self.minutes.map(|m| format!("Stops in {m} min"))),
+        }
+        l.join("  ·  ")
+    }
+
     fn toggle_pause(&mut self) {
         self.run(&["cycle", "pause"]);
     }
@@ -1119,7 +1196,7 @@ impl Player {
         match panel {
             Panel::Episodes => self.list.scroll_to_item(self.at, ScrollStrategy::Center),
             Panel::Audio | Panel::Subtitles => self.tracks = self.read_tracks(),
-            Panel::Quality => {}
+            Panel::Quality | Panel::Pace => {}
             Panel::Info => {
                 self.copied = false;
                 self.read_facts(cx)
@@ -1155,6 +1232,9 @@ impl Player {
             "c" => self.show(Panel::Subtitles, cx),
             "i" => self.show(Panel::Info, cx),
             "q" => self.show(Panel::Quality, cx),
+            "t" => self.show(Panel::Pace, cx),
+            "[" => self.set_speed(self.speed.saturating_sub(1), cx),
+            "]" => self.set_speed(self.speed + 1, cx),
             "s" => self.skip_intro(),
             "escape" => {
                 if self.panel.is_some() {
@@ -1551,11 +1631,7 @@ impl Player {
                     .px_3()
                     .truncate()
                     .text_color(theme::text_2())
-                    .child(if self.waiting {
-                        "Loading more of the film"
-                    } else {
-                        ""
-                    }),
+                    .child(self.status()),
             )
             .when(self.queue.len() > 1, |d| {
                 d.child(door(Panel::Episodes, "list-video", "Episodes (E)", cx))
@@ -1563,6 +1639,7 @@ impl Player {
             .child(door(Panel::Audio, "audio-lines", "Audio (A)", cx))
             .child(door(Panel::Subtitles, "captions", "Subtitles (C)", cx))
             .child(door(Panel::Quality, "gauge", "Quality (Q)", cx))
+            .child(door(Panel::Pace, "timer", "Speed and sleep timer (T)", cx))
             .child(door(Panel::Info, "info", "About this file (I)", cx))
             .child(
                 ui::round(
@@ -1718,6 +1795,7 @@ impl Player {
             Panel::Audio => "Audio",
             Panel::Subtitles => "Subtitles",
             Panel::Quality => "Quality",
+            Panel::Pace => "Speed and sleep timer",
             Panel::Info => "About this file",
         };
         let card = floating("popup", v)
@@ -1756,6 +1834,7 @@ impl Player {
                     d.child(self.subtitle_look(cx))
                 }),
             Panel::Quality => card.child(self.qualities(cx)),
+            Panel::Pace => card.child(self.pace(cx)),
             Panel::Info => card.child(self.info(cx)),
         })
     }
@@ -1852,6 +1931,76 @@ impl Player {
                     .text_color(theme::text_2())
                     .child("Lower quality helps on a slow connection. Your server makes the smaller copy while you watch."),
             )
+    }
+
+    fn pace(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let part = |words: &'static str| {
+            div()
+                .px_3()
+                .pt_2()
+                .pb_1()
+                .text_size(px(ts::SMALL))
+                .text_color(theme::text_2())
+                .child(words)
+        };
+        let stop = |id: SharedString, words: String, on: bool| {
+            row(id, words, on).min_h(px(40.)).py_1().flex_shrink_0()
+        };
+        let now = self.sleep;
+        v_flex()
+            .id("pace")
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_2()
+            .pb_3()
+            .child(part("Speed"))
+            .child(h_flex().px_2().pb_2().gap_1().flex_shrink_0().children(
+                SPEEDS.iter().enumerate().map(|(n, s)| {
+                    ui::chip(("speed", n), format!("{s}×"), n == self.speed, cx)
+                        .flex_1()
+                        .px_0()
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_speed(n, cx)))
+                }),
+            ))
+            .child(part("Stop by itself"))
+            .child(
+                stop("never".into(), "Never".into(), now == Sleep::Never)
+                    .on_click(cx.listener(|this, _, _, cx| this.set_sleep(Sleep::Never, cx))),
+            )
+            .when(self.next().is_some(), |d| {
+                d.child(
+                    stop(
+                        "episode".into(),
+                        "After this episode".into(),
+                        now == Sleep::Episode,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.set_sleep(Sleep::Episode, cx))),
+                )
+            })
+            .children([15, 30, 60].map(|m| {
+                let on = matches!(now, Sleep::At(_, n) if n == m);
+                let left = self.minutes.filter(|_| on);
+                let id = SharedString::from(format!("in-{m}"));
+                stop(id, format!("In {m} minutes"), on)
+                    .when_some(left, |d, n| {
+                        d.child(
+                            div()
+                                .text_color(theme::text_2())
+                                .child(format!("{n} min left")),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let then = Instant::now() + Duration::from_secs(m * 60);
+                        this.set_sleep(Sleep::At(then, m), cx)
+                    }))
+            }))
+    }
+
+    fn set_sleep(&mut self, sleep: Sleep, cx: &mut Context<Self>) {
+        self.sleep = sleep;
+        self.minutes = sleep.minutes(Instant::now());
+        self.slept = false;
+        cx.notify();
     }
 
     fn choices(&self, audio: bool, cx: &mut Context<Self>) -> Div {
@@ -2291,7 +2440,17 @@ impl Render for Player {
 
 #[cfg(test)]
 mod tests {
-    use super::{same_track, Track};
+    use super::{same_track, Sleep, Track};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_sleep_timer_counts_whole_minutes() {
+        let now = Instant::now();
+        let at = |s| Sleep::At(now + Duration::from_secs(s), 30).minutes(now);
+        assert_eq!((at(1800), at(61), at(60)), (Some(30), Some(2), Some(1)));
+        assert_eq!(at(0), Some(1), "never 0");
+        assert_eq!(Sleep::Episode.minutes(now), None);
+    }
 
     #[test]
     fn finds_the_same_track_in_another_episode() {
