@@ -440,11 +440,15 @@ fn a_smaller_copy_has_the_language_of_last_time(cx: &mut TestAppContext) {
         audio: Some(audio.into()),
         ..Default::default()
     };
-    let p = l.playable("f2", 0, &want("jpn|")).unwrap();
+    let p = l
+        .playable("f2", 0, &want("jpn|"), &Default::default())
+        .unwrap();
     assert!(p.url.contains("static=true"), "{}", p.url);
     assert_eq!((p.smaller, p.subtitles.len()), (None, 0));
 
-    let p = l.playable("f2", 2, &want("jpn|Commentary")).unwrap();
+    let p = l
+        .playable("f2", 2, &want("jpn|Commentary"), &Default::default())
+        .unwrap();
     let s = p.smaller.unwrap();
     assert!(s.drawn, "the PGS ones are missing");
     assert!(p
@@ -458,13 +462,19 @@ fn a_smaller_copy_has_the_language_of_last_time(cx: &mut TestAppContext) {
     let sub = &p.subtitles[0];
     assert_eq!((sub.key.as_str(), sub.first), ("eng|Full", true));
     // Never heard of this language: the one the file prefers.
-    let p = l.playable("f2", 3, &want("hin|")).unwrap();
+    let p = l
+        .playable("f2", 3, &want("hin|"), &Default::default())
+        .unwrap();
     assert_eq!(p.smaller.unwrap().sound, Some(1));
 
     fake.set(|s| s.no_smaller = true);
-    let e = l.playable("f2", 2, &Choice::default()).err();
+    let e = l
+        .playable("f2", 2, &Choice::default(), &Default::default())
+        .err();
     assert_eq!(e, Some(Error::NoSmaller));
-    assert!(l.playable("f2", 0, &Choice::default()).is_ok());
+    assert!(l
+        .playable("f2", 0, &Choice::default(), &Default::default())
+        .is_ok());
 }
 
 #[gpui::test]

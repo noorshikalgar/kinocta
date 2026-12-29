@@ -15,6 +15,7 @@ use crate::api::{Error, Result};
 use crate::console;
 use crate::debug::{self, Check, Got};
 use crate::details::{self, Facts};
+use crate::lang;
 use crate::library::{
     Beside, Chapter, Choice, Item, Kind, Library, Mark, Playable, Shape, Smaller, Strip, QUALITIES,
 };
@@ -505,6 +506,7 @@ impl Player {
         let (library, id) = (self.library.clone(), self.item().id.clone());
         let (whole, quality, carry) = (self.whole(), self.quality, self.carry.clone());
         let unkept = self.unkept.take();
+        let languages = settings::get(cx).languages;
         self.smaller = None;
         self.file = serde_json::Value::Null;
         (self.work, self.asked_at) = (None, None);
@@ -519,7 +521,7 @@ impl Player {
                     let choice = library.choice(&whole);
                     let want = carry.unwrap_or_else(|| choice.clone());
                     (
-                        library.playable(&id, quality, &want),
+                        library.playable(&id, quality, &want, &languages),
                         library.marks(&id),
                         (choice, want),
                     )
@@ -539,24 +541,25 @@ impl Player {
         let failed = p.as_ref().err().copied();
         match (p, &self.engine) {
             (Ok(p), Some(e)) => {
+                self.want = p.want;
                 if p.smaller.is_some() && self.want.subtitles.is_none() {
                     // From the file itself the engine finds these alone.
                     let first = p.subtitles.iter().find(|s| s.first);
                     self.want.subtitles = first.map(|s| s.key.clone());
                 }
                 // The languages of last time, before the first sound.
-                let lang = |c: &Option<String>| {
+                let code = |c: &Option<String>| {
                     let c = c.as_deref().unwrap_or("");
                     c.split('|').next().unwrap_or("").to_owned()
                 };
                 let off = self.want.subtitles.as_deref() == Some("no");
                 e.set("aid", "auto");
                 e.set("sid", if off { "no" } else { "auto" });
-                e.set("alang", &lang(&self.want.audio));
+                e.set("alang", &code(&self.want.audio));
                 let slang = if off {
                     String::new()
                 } else {
-                    lang(&self.want.subtitles)
+                    code(&self.want.subtitles)
                 };
                 e.set("slang", &slang);
                 e.open(&p.url, &self.library.client.authorization(), self.start);
@@ -1123,6 +1126,7 @@ impl Player {
                         name: s.name.clone(),
                         key: s.key.clone(),
                         on: none && self.fetching.as_ref() == Some(&s.key),
+                        forced: s.forced,
                         beside: Some(s.url.clone()),
                     });
                 }
@@ -1136,6 +1140,7 @@ impl Player {
                 name: name.clone(),
                 key: key.clone(),
                 on: s.sound == Some(*n),
+                forced: false,
                 beside: None,
             }));
         }
@@ -2471,12 +2476,8 @@ fn waiting(place: usize) -> i64 {
 /// The track with this key, or the first in the same language. `None` when
 /// the right one is on already, or there is none.
 fn same_track(tracks: &[Track], audio: bool, want: &str) -> Option<i64> {
-    let lang = |k: &str| k.split('|').next().unwrap_or("").to_owned();
-    let of = || tracks.iter().filter(|t| t.audio == audio);
-    let best = of().find(|t| t.key == want).or_else(|| {
-        let l = lang(want);
-        of().find(|t| !l.is_empty() && lang(&t.key) == l)
-    })?;
+    let of = tracks.iter().filter(|t| t.audio == audio);
+    let best = lang::best(of, |t| (t.audio, &t.key, t.forced), want)?;
     (!best.on).then_some(best.id)
 }
 
@@ -2611,6 +2612,7 @@ mod tests {
             name: String::new(),
             key: key.into(),
             on,
+            forced: false,
             beside: None,
         };
         let l = [

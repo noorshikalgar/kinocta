@@ -468,7 +468,7 @@ pub fn smaller() {
     };
     for (n, q) in QUALITIES.iter().enumerate().skip(1) {
         let start = Instant::now();
-        let p = match l.playable(id, n, &Choice::default()) {
+        let p = match l.playable(id, n, &Choice::default(), &Default::default()) {
             Ok(p) => p,
             Err(e) => {
                 println!("{}: {e:?}", q.name);

@@ -13,6 +13,7 @@ mod discover;
 mod fake;
 #[cfg(test)]
 mod journeys;
+mod lang;
 mod library;
 #[cfg(debug_assertions)]
 mod measure;

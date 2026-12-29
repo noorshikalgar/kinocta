@@ -5,6 +5,7 @@ use std::ffi::{c_char, c_double, c_int, c_void, CStr, CString};
 use std::path::PathBuf;
 
 use crate::details::{self, join};
+use crate::lang;
 
 /// What happened since the last look.
 #[derive(Debug, PartialEq)]
@@ -27,6 +28,8 @@ pub struct Track {
     /// Language and title, to find the same track in the next episode.
     pub key: String,
     pub on: bool,
+    /// Only for what a viewer of this language would not understand.
+    pub forced: bool,
     /// The address, when it is not inside the file.
     pub beside: Option<String>,
 }
@@ -257,7 +260,7 @@ impl Mpv {
                 code.clone().unwrap_or_default(),
                 title.clone().unwrap_or_default()
             );
-            let lang = code.map(|l| language(&l));
+            let lang = code.map(|l| lang::name(&l));
             let mut name = match (title.filter(|t| !t.is_empty()), lang) {
                 (Some(t), Some(l)) if t.to_lowercase().contains(&l.to_lowercase()) => t,
                 (Some(t), Some(l)) => format!("{l}, {t}"),
@@ -277,6 +280,7 @@ impl Mpv {
                 name,
                 key,
                 on: g("selected").as_deref() == Some("yes"),
+                forced: g("forced").as_deref() == Some("yes"),
                 beside: g("external-filename"),
             });
         }
@@ -468,66 +472,6 @@ pub fn codec(name: &str) -> String {
         "mpeg4" => "MPEG-4".into(),
         n => n.to_uppercase(),
     }
-}
-
-pub fn language(code: &str) -> String {
-    let name = match code.get(..code.len().min(3)).unwrap_or(code) {
-        "eng" | "en" => "English",
-        "jpn" | "ja" => "Japanese",
-        "hin" | "hi" => "Hindi",
-        "urd" | "ur" => "Urdu",
-        "ger" | "deu" | "de" => "German",
-        "fre" | "fra" | "fr" => "French",
-        "spa" | "es" => "Spanish",
-        "ita" | "it" => "Italian",
-        "por" | "pt" => "Portuguese",
-        "rus" | "ru" => "Russian",
-        "kor" | "ko" => "Korean",
-        "chi" | "zho" | "zh" => "Chinese",
-        "ara" | "ar" => "Arabic",
-        "tam" | "ta" => "Tamil",
-        "tel" | "te" => "Telugu",
-        "mal" | "ml" => "Malayalam",
-        "mar" | "mr" => "Marathi",
-        "ben" | "bn" => "Bengali",
-        "guj" | "gu" => "Gujarati",
-        "kan" | "kn" => "Kannada",
-        "pan" | "pa" => "Punjabi",
-        "tur" | "tr" => "Turkish",
-        "fas" | "per" | "fa" => "Persian",
-        "heb" | "he" => "Hebrew",
-        "ind" | "id" => "Indonesian",
-        "may" | "msa" | "ms" => "Malay",
-        "fil" => "Filipino",
-        "tha" | "th" => "Thai",
-        "vie" | "vi" => "Vietnamese",
-        "dut" | "nld" | "nl" => "Dutch",
-        "swe" | "sv" => "Swedish",
-        "nor" | "nob" | "nno" | "no" => "Norwegian",
-        "dan" | "da" => "Danish",
-        "fin" | "fi" => "Finnish",
-        "ice" | "isl" | "is" => "Icelandic",
-        "pol" | "pl" => "Polish",
-        "cze" | "ces" | "cs" => "Czech",
-        "slo" | "slk" | "sk" => "Slovak",
-        "slv" | "sl" => "Slovenian",
-        "hrv" | "hr" => "Croatian",
-        "srp" | "sr" => "Serbian",
-        "hun" | "hu" => "Hungarian",
-        "rum" | "ron" | "ro" => "Romanian",
-        "bul" | "bg" => "Bulgarian",
-        "gre" | "ell" | "el" => "Greek",
-        "ukr" | "uk" => "Ukrainian",
-        "est" | "et" => "Estonian",
-        "lav" | "lv" => "Latvian",
-        "lit" | "lt" => "Lithuanian",
-        "cat" | "ca" => "Catalan",
-        "baq" | "eus" | "eu" => "Basque",
-        "glg" | "gl" => "Galician",
-        "und" => "Unknown language",
-        _ => return code.to_owned(),
-    };
-    name.to_owned()
 }
 
 #[cfg(windows)]

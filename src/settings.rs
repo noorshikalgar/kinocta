@@ -3,6 +3,7 @@
 use gpui_kit::{App, Global};
 use serde::{Deserialize, Serialize};
 
+use crate::lang::{self, Languages};
 use crate::library::QUALITIES;
 use crate::session::Store;
 
@@ -13,6 +14,7 @@ pub struct Settings {
     pub quality: usize,
     /// In percent.
     pub subtitle_size: i32,
+    pub languages: Languages,
     pub play_next: bool,
     pub skip_intros: bool,
     pub skip_recaps: bool,
@@ -26,6 +28,7 @@ impl Default for Settings {
         Self {
             quality: 0,
             subtitle_size: 100,
+            languages: Languages::default(),
             play_next: true,
             skip_intros: false,
             skip_recaps: false,
@@ -42,6 +45,15 @@ impl Settings {
             self.quality = 0;
         }
         self.subtitle_size = self.subtitle_size.clamp(50, 200);
+        for l in [&mut self.languages.audio, &mut self.languages.subtitles] {
+            let mut kept: Vec<String> = vec![];
+            for code in l.iter().filter_map(|c| lang::code(c)) {
+                if !kept.iter().any(|k| k == code) {
+                    kept.push(code.into());
+                }
+            }
+            *l = kept;
+        }
         self
     }
 }

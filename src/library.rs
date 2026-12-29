@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::api::{escape, Client, Error, Result};
+use crate::lang::{self, Languages, Voice};
 
 /// The server counts time in ten-millionths of a second.
 const TICKS: f64 = 10_000_000.;
@@ -224,6 +225,7 @@ struct Stream {
     video_range: Option<String>,
     is_external: bool,
     is_default: bool,
+    is_forced: bool,
     title: Option<String>,
     is_text_subtitle_stream: bool,
 }
@@ -298,7 +300,7 @@ impl Item {
         }
         let mut heard: Vec<String> = vec![];
         for a in of("Audio") {
-            let name = crate::mpv::language(a.language.as_deref().unwrap_or("und"));
+            let name = lang::name(a.language.as_deref().unwrap_or("und"));
             if !heard.contains(&name) {
                 heard.push(name);
             }
@@ -399,6 +401,32 @@ struct Page {
 /// Few details: enough to draw a card, quick for the server.
 const FEW: &str = "EnableImageTypes=Primary,Backdrop&ImageTypeLimit=1&EnableTotalRecordCount=false";
 
+impl Stream {
+    /// The same key as the track has in the player.
+    fn key(&self) -> String {
+        let title = match self.is_external {
+            true => self.display_title.as_deref(),
+            false => self.title.as_deref(),
+        };
+        let lang = self.language.as_deref();
+        format!("{}|{}", lang.unwrap_or(""), title.unwrap_or(""))
+    }
+
+    fn voice(&self) -> Option<Voice> {
+        let audio = match self.kind.as_deref() {
+            Some("Audio") => true,
+            Some("Subtitle") => false,
+            _ => return None,
+        };
+        Some(Voice {
+            audio,
+            key: self.key(),
+            first: self.is_default,
+            forced: self.is_forced,
+        })
+    }
+}
+
 /// Subtitles in a file of their own.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Beside {
@@ -409,12 +437,15 @@ pub struct Beside {
     pub key: String,
     /// The ones to show when nobody chose any.
     pub first: bool,
+    pub forced: bool,
 }
 
 /// Where a file starts and what belongs to it.
 pub struct Playable {
     pub url: String,
     pub source: String,
+    /// The sound and subtitles to play.
+    pub want: Choice,
     pub subtitles: Vec<Beside>,
     /// Pictures for the seek bar, if the server has made them.
     pub strip: Option<Strip>,
@@ -632,7 +663,13 @@ impl Library {
     }
 
     /// `quality` is a place in `QUALITIES`.
-    pub fn playable(&self, id: &str, quality: usize, want: &Choice) -> Result<Playable> {
+    pub fn playable(
+        &self,
+        id: &str,
+        quality: usize,
+        chosen: &Choice,
+        languages: &Languages,
+    ) -> Result<Playable> {
         let mut all: serde_json::Value = self.item_as(id)?;
         let file = all["MediaSources"][0].clone();
         let item: Item = serde_json::from_value(all.take()).map_err(|_| Error::NotJellyfin)?;
@@ -646,8 +683,20 @@ impl Library {
         }
         let base = &self.client.url;
         let quality = QUALITIES.get(quality).filter(|q| q.rate > 0);
+        // A smaller copy comes without subtitles that are pictures.
+        let copy = quality.is_some();
+        let voices: Vec<Voice> = (source.media_streams.iter())
+            .filter(|s| {
+                !copy
+                    || s.is_external
+                    || s.kind.as_deref() != Some("Subtitle")
+                    || s.is_text_subtitle_stream
+            })
+            .filter_map(Stream::voice)
+            .collect();
+        let want = lang::choose(chosen, languages, &voices);
         let smaller = match quality {
-            Some(q) => Some(self.smaller(id, &sid, &source, q, want)?),
+            Some(q) => Some(self.smaller(id, &sid, &source, q, &want)?),
             None => None,
         };
         let subtitles = source
@@ -664,18 +713,14 @@ impl Library {
                 };
                 let lang = s.language.clone().unwrap_or_default();
                 let name = s.display_title.clone().unwrap_or_default();
-                // The same key as the track has when it plays from the file.
-                let title = match s.is_external {
-                    true => name.as_str(),
-                    false => s.title.as_deref().unwrap_or(""),
-                };
                 Beside {
                     url: format!(
                         "{base}/Videos/{id}/{sid}/Subtitles/{}/0/Stream.{ext}",
                         s.index
                     ),
-                    key: format!("{lang}|{title}"),
+                    key: s.key(),
                     first: s.is_default,
+                    forced: s.is_forced,
                     name,
                     lang,
                 }
@@ -687,6 +732,7 @@ impl Library {
                 None => format!("{base}/Videos/{id}/stream?static=true&mediaSourceId={sid}"),
             },
             source: sid,
+            want,
             subtitles,
             strip,
             chapters,
@@ -735,12 +781,11 @@ impl Library {
             .iter()
             .filter(|s| s.kind.as_deref() == Some("Audio"))
             .map(|s| {
-                let lang = s.language.clone().unwrap_or_default();
                 let name = s.display_title.clone();
                 (
                     s.index,
                     name.unwrap_or_else(|| format!("Track {}", s.index)),
-                    format!("{lang}|{}", s.title.as_deref().unwrap_or("")),
+                    s.key(),
                     s.is_default,
                 )
             })

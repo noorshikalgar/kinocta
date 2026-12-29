@@ -83,7 +83,7 @@ pub fn original(source: &Value) -> Facts {
     let sounds: Vec<_> = of("Audio")
         .map(|s| {
             join(vec![
-                text(s, "Language").map(|l| crate::mpv::language(&l)),
+                text(s, "Language").map(|l| crate::lang::name(&l)),
                 text(s, "Codec").map(|c| codec(&c)),
                 text(s, "Profile").filter(|p| p.contains("Atmos") || p.contains("DTS")),
                 number(s, "Channels").map(|c| channels(c as u32)),
