@@ -486,7 +486,15 @@ impl Library {
     }
 
     pub fn watchlist(&self) -> Result<Vec<Item>> {
-        self.list("/Items?filters=Likes&recursive=true&includeItemTypes=Movie,Series,Season,Episode&sortBy=SortName&limit=60&fields=Overview")
+        self.list("/Items?filters=Likes&recursive=true&includeItemTypes=Movie,Series,Season,Episode&sortBy=SortName&limit=500&fields=Overview")
+    }
+
+    /// Good things this person has not finished, for a short watchlist.
+    pub fn suggestions(&self) -> Result<Vec<Item>> {
+        let mut l = self.list("/Items?includeItemTypes=Movie,Series&recursive=true&filters=IsUnplayed&sortBy=CommunityRating,SortName&sortOrder=Descending&limit=60")?;
+        l.retain(|i| !i.liked() && !i.user_data.played && i.position() == 0.);
+        l.truncate(18);
+        Ok(l)
     }
 
     /// New films, or shows with new episodes.

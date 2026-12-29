@@ -91,13 +91,14 @@ enum Page {
     Home,
     Films,
     Shows,
+    Watchlist,
     Search,
     /// One film or show, by id.
     Item(String),
     Settings,
 }
 
-/// The rows of Home, in order.
+/// The rows of Home, in order. The watchlist has its own page.
 #[derive(Clone, Copy, PartialEq)]
 enum Row {
     Resume,
@@ -106,6 +107,11 @@ enum Row {
     Films,
     Shows,
 }
+
+/// Its place in `ROWS`.
+const WATCHLIST: usize = 2;
+/// A list shorter than this gets suggestions below it.
+const SHORT: usize = 12;
 
 const ROWS: [(Row, &str, &str); 5] = [
     (Row::Resume, "Continue", "resume"),
@@ -189,9 +195,11 @@ pub struct Browse {
     back: Vec<Page>,
     rows: [List; 5],
     slides: [ScrollHandle; 5],
-    /// How far Home, the search, the text of an item and the settings are
-    /// scrolled.
-    scrolls: [ScrollHandle; 4],
+    /// How far Home, the search, the text of an item, the settings and the
+    /// watchlist are scrolled.
+    scrolls: [ScrollHandle; 5],
+    /// For a short watchlist. They stay the same while the page is open.
+    suggestions: List,
     films: List,
     shows: List,
     grids: [UniformListScrollHandle; 2],
@@ -270,6 +278,7 @@ impl Browse {
             rows: [Load::Wait, Load::Wait, Load::Wait, Load::Wait, Load::Wait],
             slides: Default::default(),
             scrolls: Default::default(),
+            suggestions: Load::Wait,
             films: Load::Wait,
             shows: Load::Wait,
             grids: [
@@ -386,22 +395,43 @@ impl Browse {
     }
 
     pub fn load_home(&mut self, cx: &mut Context<Self>) {
-        for (i, (row, ..)) in ROWS.into_iter().enumerate() {
-            if let Load::Bad(_) = self.rows[i] {
-                self.rows[i] = Load::Wait;
-            }
-            let question = move |l: Library| match row {
-                Row::Resume => l.resume(),
-                Row::Next => l.next_up(),
-                Row::Watchlist => l.watchlist(),
-                Row::Films => l.newest(Kind::Movie),
-                Row::Shows => l.newest(Kind::Episode),
-            };
-            self.ask(cx, question, move |this, r, _| {
-                this.rows[i].take(r.map(Arc::new))
-            });
+        for i in 0..ROWS.len() {
+            self.load_row(i, cx);
         }
         cx.notify();
+    }
+
+    fn load_row(&mut self, i: usize, cx: &mut Context<Self>) {
+        let row = ROWS[i].0;
+        if let Load::Bad(_) = self.rows[i] {
+            self.rows[i] = Load::Wait;
+        }
+        let question = move |l: Library| match row {
+            Row::Resume => l.resume(),
+            Row::Next => l.next_up(),
+            Row::Watchlist => l.watchlist(),
+            Row::Films => l.newest(Kind::Movie),
+            Row::Shows => l.newest(Kind::Episode),
+        };
+        self.ask(cx, question, move |this, r, cx| {
+            this.rows[i].take(r.map(Arc::new));
+            if i == WATCHLIST && this.page == Page::Watchlist {
+                this.suggest(cx);
+            }
+        });
+    }
+
+    fn suggest(&mut self, cx: &mut Context<Self>) {
+        let short = |l: &Arc<Vec<Item>>| l.len() < SHORT;
+        if !self.rows[WATCHLIST].ready().is_some_and(short) {
+            self.suggestions = Load::Ready(Arc::default());
+            return;
+        }
+        self.ask(
+            cx,
+            |l| l.suggestions(),
+            |this, r, _| this.suggestions.take(r.map(Arc::new)),
+        );
     }
 
     fn load_all(&mut self, kind: Kind, cx: &mut Context<Self>) {
@@ -559,6 +589,7 @@ impl Browse {
             Page::Home => self.load_home(cx),
             Page::Films => self.load_all(Kind::Movie, cx),
             Page::Shows => self.load_all(Kind::Series, cx),
+            Page::Watchlist => self.load_row(WATCHLIST, cx),
             Page::Item(id) => self.load_item(&id, cx),
             Page::Search | Page::Settings => {}
         }
@@ -682,10 +713,10 @@ impl Browse {
     /// Changes one item everywhere it is shown.
     fn patch(&mut self, id: &str, f: impl Fn(&mut Item)) {
         self.sifted = Default::default();
-        let lists = self
-            .rows
-            .iter_mut()
-            .chain([&mut self.films, &mut self.shows]);
+        let lists =
+            self.rows
+                .iter_mut()
+                .chain([&mut self.films, &mut self.shows, &mut self.suggestions]);
         let lists = lists.chain(self.found.as_mut());
         for l in lists.chain(self.details.values_mut().map(|d| &mut d.episodes)) {
             if let Load::Ready(l) = l {
@@ -759,13 +790,28 @@ impl Browse {
     fn like(&mut self, item: &Item, cx: &mut Context<Self>) {
         let (id, on) = (item.id.clone(), !item.liked());
         self.patch(&id, |i| i.user_data.likes = on.then_some(true));
+        // On its own page nothing moves away under the mouse: what is taken
+        // off stays until the page is left, what is new comes at the end.
+        let mut added = false;
+        if let (Page::Watchlist, Load::Ready(l)) = (&self.page, &mut self.rows[WATCHLIST]) {
+            if on && l.iter().all(|i| i.id != id) {
+                let mut new = item.clone();
+                new.user_data.likes = Some(true);
+                Arc::make_mut(l).push(new);
+                added = true;
+            }
+        }
         let q = id.clone();
         self.ask(
             cx,
             move |l| l.set_liked(&q, on),
             move |this, r, cx| match r {
+                Ok(()) if this.page == Page::Watchlist => {}
                 Ok(()) => this.load_home(cx),
                 Err(e) => {
+                    if let (true, Load::Ready(l)) = (added, &mut this.rows[WATCHLIST]) {
+                        Arc::make_mut(l).retain(|i| i.id != id);
+                    }
                     this.patch(&id, |i| i.user_data.likes = (!on).then_some(true));
                     this.complain(e);
                 }
@@ -816,6 +862,15 @@ impl Browse {
                 }
             }
             Page::Shows => format!("shows {}", count(&self.shows)),
+            Page::Watchlist => {
+                let all = self.rows[WATCHLIST].ready().map_or(&[][..], |l| l);
+                format!(
+                    "watchlist {}, {} still on it, suggestions {}",
+                    count(&self.rows[WATCHLIST]),
+                    all.iter().filter(|i| i.liked()).count(),
+                    count(&self.suggestions)
+                )
+            }
             Page::Search => format!(
                 "found {}",
                 self.found.as_ref().map_or("nothing yet".into(), count)
@@ -860,6 +915,15 @@ impl Browse {
             "home" => self.open_page(Page::Home, cx),
             "films" => self.open_page(Page::Films, cx),
             "shows" => self.open_page(Page::Shows, cx),
+            "watchlist" => self.open_page(Page::Watchlist, cx),
+            "add suggestion" => {
+                let i = self.suggestions.ready().unwrap()[0].clone();
+                self.like(&i, cx)
+            }
+            "first of watchlist" => {
+                let i = self.rows[WATCHLIST].ready().unwrap()[0].clone();
+                self.like(&i, cx)
+            }
             "back" => self.go_back(cx),
             "only drama" => {
                 let s = Sift {
@@ -1007,6 +1071,7 @@ impl Browse {
             .child(tab("home", "Home", Page::Home, cx))
             .child(tab("films", "Films", Page::Films, cx))
             .child(tab("shows", "Shows", Page::Shows, cx))
+            .child(tab("watchlist-tab", "Watchlist", Page::Watchlist, cx))
             .child(div().flex_1())
             .child(
                 div().w(px(220.)).child(
@@ -1445,6 +1510,9 @@ impl Browse {
             }
         });
         for (n, (row, title, id)) in ROWS.into_iter().enumerate() {
+            if row == Row::Watchlist {
+                continue;
+            }
             let shape = match row {
                 Row::Resume | Row::Next => Shape::Still,
                 _ => Shape::Poster,
@@ -1555,6 +1623,117 @@ impl Browse {
                     .child(list.track_scroll(handle))
                     .vertical_scrollbar(handle),
             )
+            .into_any_element()
+    }
+
+    /// A card with a button that puts it on the watchlist or takes it off.
+    fn keepable(&self, from: &str, i: &Item, shape: Shape, cx: &mut Context<Self>) -> Div {
+        let id = |what: &str| SharedString::from(format!("{from}-{what}-{}", i.id));
+        let (icon, tip) = match i.liked() {
+            true => ("bookmark-check", "Take it off the watchlist"),
+            false => ("bookmark-plus", "Put it on the watchlist"),
+        };
+        let item = i.clone();
+        div()
+            .relative()
+            .flex_shrink_0()
+            .child(self.card(id("card"), i, shape, cx))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(8.))
+                    .left(px(8.))
+                    .occlude()
+                    .rounded(px(18.))
+                    .bg(rgba(0x000000c0))
+                    .child(
+                        ui::round(id("keep"), icon, tip, cx)
+                            .size(px(36.))
+                            .on_click(cx.listener(move |this, _, _, cx| this.like(&item, cx))),
+                    ),
+            )
+    }
+
+    /// What somebody wants to watch, and ideas while that is little.
+    fn watchlist(&self, cx: &mut Context<Self>) -> AnyElement {
+        let list = match &self.rows[WATCHLIST] {
+            Load::Bad(e) => return self.trouble(*e, cx).into_any_element(),
+            Load::Wait => {
+                return h_flex()
+                    .p_6()
+                    .gap_4()
+                    .flex_wrap()
+                    .overflow_hidden()
+                    .children((0..8).map(|_| ghost(Shape::Poster)))
+                    .into_any_element()
+            }
+            Load::Ready(l) => l.clone(),
+        };
+        let cards = |from: &str, l: &[Item], episodes: bool, cx: &mut Context<Self>| {
+            let shape = match episodes {
+                true => Shape::Still,
+                false => Shape::Poster,
+            };
+            let l: Vec<_> = l
+                .iter()
+                .filter(|i| (i.kind == Kind::Episode) == episodes)
+                .map(|i| self.keepable(from, i, shape, cx))
+                .collect();
+            (!l.is_empty()).then(|| {
+                h_flex()
+                    .px_6()
+                    .gap_4()
+                    .items_start()
+                    .flex_wrap()
+                    .children(l)
+            })
+        };
+        let mut page = v_flex()
+            .id("watchlist-page")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scrolls[4])
+            .pb_6();
+        if list.is_empty() {
+            // As high as the row of posters that takes its place.
+            page = page.child(
+                v_flex()
+                    .h(px(52. + POSTER.1 + 48.))
+                    .flex_shrink_0()
+                    .px_6()
+                    .gap_2()
+                    .items_center()
+                    .justify_center()
+                    .text_center()
+                    .child(
+                        ui::icon("bookmark")
+                            .size(px(40.))
+                            .text_color(theme::text_2()),
+                    )
+                    .child(ui::title("Your watchlist is empty"))
+                    .child(div().max_w(px(480.)).text_color(theme::text_2()).child(
+                        "Keep films and shows here for later. Press the bookmark on one, here or on its own page.",
+                    )),
+            );
+        }
+        for (title, episodes) in [("Films and shows", false), ("Episodes", true)] {
+            if let Some(row) = cards("list", &list, episodes, cx) {
+                page = page.child(section(title)).child(row);
+            }
+        }
+        let ideas = match &self.suggestions {
+            Load::Ready(l) => cards("idea", l, false, cx),
+            _ => None,
+        };
+        if let Some(row) = ideas {
+            page = page
+                .child(section("Best rated, still to watch").pt_8())
+                .child(row);
+        }
+        div()
+            .size_full()
+            .child(page)
+            .vertical_scrollbar(&self.scrolls[4])
             .into_any_element()
     }
 
@@ -2760,6 +2939,7 @@ impl Render for Browse {
                 .into_any_element(),
             Page::Films => self.grid("films-grid", &self.films, 0, window, cx),
             Page::Shows => self.grid("shows-grid", &self.shows, 1, window, cx),
+            Page::Watchlist => self.watchlist(cx),
             Page::Search => match &self.found {
                 Some(l) => self.results(l, cx),
                 None => div()

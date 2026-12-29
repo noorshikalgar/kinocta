@@ -12,7 +12,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE, PORT = pathlib.Path(sys.argv[1]), int(sys.argv[2])
 MIN = 600_000_000
-liked, wishes = {"copper", "maps", "under", "s-nine-18", "canyon"}, {}
+# LIKED=none: an empty watchlist.
+liked, wishes = set() if os.environ.get("LIKED") == "none" else {"copper", "maps", "under", "s-nine-18", "canyon"}, {}
 
 FILMS = [  # id, name, year, minutes, rating, for whom, genres, added, story
     ("salt", "The Salt Road", 2019, 128, 7.8, "PG-13", "Adventure Drama", 3, "A salt caravan loses its guide on the second day. The only one who knows the way back is eleven years old and has told no one."),
@@ -184,6 +185,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send({})
         if p == "/Items":
             if q.get("filters") == "Likes": return items([by_id(i) for i in sorted(liked)])
+            if q.get("sortby", "").startswith("CommunityRating"): return items(sorted(everything(), key=lambda i: -(i.get("CommunityRating") or 0)))
             if "searchterm" in q:
                 w = q["searchterm"].lower(); return items([i for i in everything() + [e for s in SHOWS[1:] for e in episodes(s)] if w in i["Name"].lower()][:60])
             return items(sorted((i for i in everything() if i["Type"] in q["includeitemtypes"]), key=lambda i: re.sub("^(the|a) ", "", i["Name"].lower())))

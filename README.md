@@ -38,10 +38,10 @@ Kinocta plays films and shows from your own [Jellyfin](https://jellyfin.org) ser
 - **Media keys.** Play, pause, next and previous on your keyboard, also when Kinocta is in the background.
 - **Subtitles and audio.** Change track, subtitle size and timing while you watch. Languages are remembered for each show.
 - **Next episode.** A card at the credits, skip intro, and the episode list inside the player.
-- **Home.** What you are watching, the next episodes, your watchlist and what is new.
+- **Home.** What you are watching, the next episodes and what is new.
 - **Library.** Search, sorting, genres, and a button that hides what you have watched.
 - **Shows.** Each show opens at your next episode. Jump to any episode by number.
-- **Watchlist.** For films, shows, one season or a single episode.
+- **Watchlist.** Its own page, for films, shows, one season or a single episode. A short list gets suggestions.
 - **Sign in** with Quick Connect or a password. Servers on your network are found for you.
 
 | | |

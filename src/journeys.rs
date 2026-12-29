@@ -277,6 +277,33 @@ fn watchlist_reaches_home(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn makes_a_first_watchlist_and_undoes_a_slip(cx: &mut TestAppContext) {
+    let (fake, _dir, mut app) = signed_in(cx);
+    // Film 1 is half watched, so it is no suggestion.
+    let empty = "watchlist 0, 0 still on it, suggestions 1";
+    assert_eq!(app.go("watchlist"), empty);
+    let one = "watchlist 1, 1 still on it, suggestions 1";
+    assert_eq!(app.go("add suggestion"), one);
+
+    // Taken off by accident: it is still there to put back.
+    let off = "watchlist 1, 0 still on it, suggestions 1";
+    assert_eq!(app.go("first of watchlist"), off);
+    assert_eq!(app.go("first of watchlist"), one);
+
+    // The server remembers, and what is on the list is no suggestion.
+    app.go("films");
+    let later = "watchlist 1, 1 still on it, suggestions 0";
+    assert_eq!(app.go("watchlist"), later);
+    app.go("first of watchlist");
+    app.go("films");
+    assert_eq!(app.go("watchlist"), empty);
+
+    // Not saved: it does not pretend.
+    fake.set(|s| s.broken = true);
+    assert_eq!(app.go("add suggestion"), empty);
+}
+
+#[gpui::test]
 fn goes_to_an_episode_and_marks_a_season(cx: &mut TestAppContext) {
     let (_fake, _dir, mut app) = signed_in(cx);
     app.go("shows");
