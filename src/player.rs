@@ -67,6 +67,37 @@ const SPEEDS: [f64; 6] = [0.75, 1., 1.25, 1.5, 1.75, 2.];
 /// Where 1 is in `SPEEDS`.
 const NORMAL: usize = 1;
 
+/// A part of an episode that people skip.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Skip {
+    Intro,
+    Recap,
+}
+
+impl Skip {
+    fn of(m: &Mark) -> Option<Self> {
+        match m.kind.as_str() {
+            "Intro" => Some(Skip::Intro),
+            "Recap" => Some(Skip::Recap),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Skip::Intro => "intro",
+            Skip::Recap => "recap",
+        }
+    }
+}
+
+/// The part to skip at this second, and where it ends.
+fn part_at(marks: &[Mark], second: f64) -> Option<(Skip, f64)> {
+    let here = |m: &&Mark| (m.start()..m.end() - 1.).contains(&second);
+    let l = marks.iter().filter(here);
+    l.filter_map(|m| Some((Skip::of(m)?, m.end()))).next()
+}
+
 /// When to stop for somebody who falls asleep.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Sleep {
@@ -108,14 +139,15 @@ pub struct Player {
     start: f64,
     engine: Option<Mpv>,
     keys: Option<media::Keys>,
-    /// The intro of this file was skipped by itself. Once is enough: somebody
-    /// who goes back wants to see it.
-    skipped: bool,
+    /// Parts of this file that were skipped by themselves. Once is enough:
+    /// somebody who goes back wants to see it.
+    skipped: Vec<Skip>,
     state: State,
     source: String,
     /// Parts of the film the server knows the times of.
     marks: Result<Vec<Mark>>,
-    in_intro: bool,
+    /// The part being shown that can be skipped, for its button.
+    skippable: Option<Skip>,
     position: f64,
     length: f64,
     paused: bool,
@@ -201,7 +233,7 @@ fn mark_words(m: &Mark) -> String {
     let name = match m.kind.as_str() {
         "Intro" => "Intro",
         "Outro" => "Credits",
-        "Recap" => "Recap (Kinocta does not use it)",
+        "Recap" => "Recap",
         "Preview" => "Preview (Kinocta does not use it)",
         "Commercial" => "Commercial (Kinocta does not use it)",
         _ => "Unknown part (Kinocta does not use it)",
@@ -324,10 +356,10 @@ impl Player {
             state: State::Opening,
             source: String::new(),
             marks: Ok(vec![]),
-            in_intro: false,
+            skippable: None,
             position: start,
             length: 0.,
-            skipped: false,
+            skipped: vec![],
             paused: false,
             muted: false,
             waiting: false,
@@ -434,13 +466,13 @@ impl Player {
         self.position = start;
         self.length = self.item().seconds();
         self.marks = Ok(vec![]);
-        self.in_intro = false;
+        self.skippable = None;
         debug::say("Player", format!("Opening {}", self.code()));
         self.tracks.clear();
         self.source.clear();
         self.forget_sheets(cx);
         self.keep_credits = false;
-        self.skipped = false;
+        self.skipped.clear();
         self.state = State::Opening;
         self.curtain.go(1., QUICK);
         self.wake();
@@ -579,7 +611,9 @@ impl Player {
                 "None. The server answered, but knows no times for this".into(),
             ),
             Ok(m) => {
-                let used = m.iter().any(|m| m.kind == "Intro" || m.kind == "Outro");
+                let used = m
+                    .iter()
+                    .any(|m| matches!(m.kind.as_str(), "Intro" | "Recap" | "Outro"));
                 let words: Vec<_> = m.iter().map(mark_words).collect();
                 (if used { Got::Yes } else { Got::No }, words.join(", "))
             }
@@ -829,10 +863,20 @@ impl Player {
             self.dragged = None;
         }
         let playing = self.state == State::Playing && self.dragged.is_none();
-        if settings.skip_intros && playing && !self.skipped && self.intro_end().is_some() {
-            self.skipped = true;
-            debug::say("Player", "Skipping the intro, as chosen in Settings");
-            self.skip_intro();
+        if let Some((part, _)) = self.part().filter(|_| playing) {
+            let wanted = match part {
+                Skip::Intro => settings.skip_intros,
+                Skip::Recap => settings.skip_recaps,
+            };
+            if wanted && !self.skipped.contains(&part) {
+                self.skipped.push(part);
+                let name = part.name();
+                debug::say(
+                    "Player",
+                    format!("Skipping the {name}, as chosen in Settings"),
+                );
+                self.skip_part();
+            }
         }
         let asleep = matches!(self.sleep, Sleep::At(t, _) if t <= Instant::now());
         if asleep && self.state == State::Playing {
@@ -847,15 +891,20 @@ impl Player {
         self.minutes = minutes;
         // The button comes and goes with the time alone, also when the
         // controls are away and nothing else is drawn again.
-        let in_intro = self.state == State::Playing && self.intro_end().is_some();
-        if in_intro != self.in_intro {
-            self.in_intro = in_intro;
+        let part = self.part().map(|p| p.0);
+        if part != self.skippable {
+            if let Some(old) = self.skippable {
+                debug::say("Player", format!("The {} is over", old.name()));
+            }
+            if let Some(new) = part {
+                let name = new.name();
+                debug::say(
+                    "Player",
+                    format!("The {name} begins: the skip button is shown"),
+                );
+            }
+            self.skippable = part;
             changed = true;
-            let words = match in_intro {
-                true => "The intro begins: the skip button is shown",
-                false => "The intro is over",
-            };
-            debug::say("Player", words);
         }
         if self.state == State::Playing && self.reported.elapsed() > REPORT {
             self.report("/Progress");
@@ -1235,7 +1284,7 @@ impl Player {
             "t" => self.show(Panel::Pace, cx),
             "[" => self.set_speed(self.speed.saturating_sub(1), cx),
             "]" => self.set_speed(self.speed + 1, cx),
-            "s" => self.skip_intro(),
+            "s" => self.skip_part(),
             "escape" => {
                 if self.panel.is_some() {
                     self.shut(cx);
@@ -1258,14 +1307,13 @@ impl Player {
         all.iter().filter(move |m| m.kind == kind)
     }
 
-    fn intro_end(&self) -> Option<f64> {
-        self.marks_of("Intro")
-            .find(|m| (m.start()..m.end() - 1.).contains(&self.position))
-            .map(Mark::end)
+    fn part(&self) -> Option<(Skip, f64)> {
+        let marks = self.marks.as_ref().ok()?;
+        part_at(marks, self.position).filter(|_| self.state == State::Playing)
     }
 
-    fn skip_intro(&mut self) {
-        if let Some(end) = self.intro_end() {
+    fn skip_part(&mut self) {
+        if let Some((_, end)) = self.part() {
             self.run(&["seek", &format!("{end:.3}"), "absolute+exact"]);
         }
     }
@@ -1762,8 +1810,9 @@ impl Player {
         )
     }
 
-    fn intro_button(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        self.intro_end().filter(|_| self.panel.is_none())?;
+    fn skip_button(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let (part, _) = self.part().filter(|_| self.panel.is_none())?;
+        let words = format!("Skip {}", part.name());
         Some(
             div()
                 .id("intro-place")
@@ -1774,9 +1823,9 @@ impl Player {
                 .child(
                     ui::primary("intro", cx)
                         .icon(ui::icon("skip-forward"))
-                        .label("Skip intro")
-                        .tooltip("Skip intro (S)")
-                        .on_click(cx.listener(|this, _, _, _| this.skip_intro())),
+                        .label(words.clone())
+                        .tooltip(format!("{words} (S)"))
+                        .on_click(cx.listener(|this, _, _, _| this.skip_part())),
                 ),
         )
     }
@@ -2431,7 +2480,7 @@ impl Render for Player {
             })
             // Under everything that asks for an answer.
             .children(console.map(|c| console::place(c, self.above(), size)))
-            .children(self.intro_button(cx))
+            .children(self.skip_button(cx))
             .children(self.next_card(cx))
             .children(self.popup(window, cx))
             .when(bars, |d| d.children(self.peek(window)))
@@ -2440,8 +2489,27 @@ impl Render for Player {
 
 #[cfg(test)]
 mod tests {
-    use super::{same_track, Sleep, Track};
+    use super::{part_at, same_track, Mark, Skip, Sleep, Track};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_recap_and_the_intro_after_it_are_two_parts() {
+        let mark = |kind: &str, from: i64, to: i64| -> Mark {
+            serde_json::from_value(serde_json::json!({
+                "Type": kind, "StartTicks": from * 10_000_000, "EndTicks": to * 10_000_000
+            }))
+            .unwrap()
+        };
+        let l = [
+            mark("Outro", 0, 5),
+            mark("Recap", 0, 40),
+            mark("Intro", 40, 100),
+        ];
+        assert_eq!(part_at(&l, 3.), Some((Skip::Recap, 40.)));
+        assert_eq!(part_at(&l, 39.5), None, "nothing left to skip");
+        assert_eq!(part_at(&l, 40.), Some((Skip::Intro, 100.)));
+        assert_eq!(part_at(&l, 120.), None);
+    }
 
     #[test]
     fn the_sleep_timer_counts_whole_minutes() {

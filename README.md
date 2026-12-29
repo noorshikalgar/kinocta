@@ -70,7 +70,7 @@ You need 64-bit Windows 10 or 11.
 | `F` | Full screen |
 | `E` `A` `C` `Q` `I` | Episodes, audio, subtitles, quality, file details |
 | `N` `P` | Next episode, previous episode |
-| `S` | Skip the intro, if your server knows where it is |
+| `S` | Skip the recap or intro, if your server knows where it is |
 | `[` `]` | Slower, faster |
 | `T` | Speed and sleep timer |
 | `Esc` | Close the panel, leave full screen, go back |

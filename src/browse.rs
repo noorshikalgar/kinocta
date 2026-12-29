@@ -2559,6 +2559,14 @@ impl Browse {
                 |s, on| s.skip_intros = on,
                 cx,
             ))
+            .child(switch(
+                "skip-recaps",
+                "Skip recaps",
+                "The \"previously on\" part, where your server knows the times.",
+                now.skip_recaps,
+                |s, on| s.skip_recaps = on,
+                cx,
+            ))
             .child(part("Subtitles"))
             .child(line(
                 "Size".into(),

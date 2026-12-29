@@ -15,6 +15,7 @@ pub struct Settings {
     pub subtitle_size: i32,
     pub play_next: bool,
     pub skip_intros: bool,
+    pub skip_recaps: bool,
     pub check_updates: bool,
     /// The debug console can be opened.
     pub console: bool,
@@ -27,6 +28,7 @@ impl Default for Settings {
             subtitle_size: 100,
             play_next: true,
             skip_intros: false,
+            skip_recaps: false,
             check_updates: false,
             console: false,
         }
