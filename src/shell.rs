@@ -57,12 +57,14 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Self {
         settings::load(&store, cx);
+        let console = cx.new(|_| Console::new());
+        console::share(&console, cx);
         let mut this = Self {
             screen: connect_screen(&store, ask, window, cx),
             store,
             ask,
             work: Task::ready(()),
-            console: cx.new(|_| Console::new()),
+            console,
             _keys: cx.observe_keystrokes(|this, e, _, cx| {
                 let k = &e.keystroke;
                 if k.key == console::KEY && !k.modifiers.modified() {
@@ -313,7 +315,7 @@ fn connect_screen(
 }
 
 impl Render for Shell {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (screen, strip, bare) = match &self.screen {
             Screen::Connect { view, .. } => (view.clone().into_any_element(), None, false),
             Screen::Home(home) => (
@@ -339,6 +341,10 @@ impl Render for Shell {
             .when(!bare, |d| d.child(TitleBar::new().child(crate::APP_NAME)))
             .children(strip.filter(|_| !bare))
             .child(div().flex_1().min_h_0().w_full().child(screen))
-            .child(self.console.clone())
+            // The player puts it among its own things.
+            .when(!bare, |d| {
+                let c = self.console.clone();
+                d.child(console::place(c, 16., window.viewport_size()))
+            })
     }
 }

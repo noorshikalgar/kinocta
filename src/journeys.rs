@@ -469,7 +469,12 @@ fn the_debug_console_opens_with_its_key_and_tells_no_secrets(cx: &mut TestAppCon
     for secret in ["127.0.0.1", "attic", "token", "u1", "Film", "userId"] {
         assert!(!all.contains(secret), "{secret} is in: {all}");
     }
-    assert_eq!(console(&mut app), "closed");
+    // Esc closes it and stays on the page.
+    app.cx.simulate_keystrokes("escape");
+    app.settle();
+    let now = app.shell.read_with(&app.cx, |s, cx| s.console(cx));
+    assert_eq!(now, "closed");
+    assert_eq!(app.go(""), "films 2");
 
     // It works while somebody types, and off means off.
     app.cx.simulate_keystrokes("ctrl-k");

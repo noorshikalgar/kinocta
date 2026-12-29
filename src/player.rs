@@ -12,6 +12,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::api::{Error, Result};
+use crate::console;
 use crate::debug::{self, Check, Got};
 use crate::details::{self, Facts};
 use crate::library::{
@@ -233,7 +234,7 @@ impl Player {
                 .step(1.)
                 .default_value(100.)
         });
-        let watch = vec![
+        let mut watch = vec![
             cx.observe(&pictures, |_, _, cx| cx.notify()),
             cx.subscribe(&seek, |this, _, e: &SliderEvent, cx| {
                 let (part, how) = match e {
@@ -254,6 +255,10 @@ impl Player {
                 }
             }),
         ];
+        if let Some(c) = console::shared(cx) {
+            // It pushes the subtitles up.
+            watch.push(cx.observe(&c, |_, _, cx| cx.notify()));
+        }
         let tick = cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor().timer(TICK).await;
             if this.update_in(cx, |this, w, cx| this.tick(w, cx)).is_err() {
@@ -1048,9 +1053,14 @@ impl Player {
             && self.moved.0.elapsed() > long
     }
 
-    /// Subtitles stand above the controls while those are there.
-    fn lift_subtitles(&mut self, tall: f32) {
-        let line = (100. - 100. * CONTROLS / tall.max(1.) * self.bars.now()).round() as i32;
+    /// Subtitles stand above the controls and the debug console while those
+    /// are there.
+    fn lift_subtitles(&mut self, tall: f32, console: f32) {
+        let mut up = CONTROLS * self.bars.now();
+        if console > 0. {
+            up = up.max(self.above() + console);
+        }
+        let line = (100. - 100. * up / tall.max(1.)).round() as i32;
         if line != self.line {
             self.line = line;
             self.set("sub-pos", &line.to_string());
@@ -1139,6 +1149,7 @@ impl Player {
             "escape" => {
                 if self.panel.is_some() {
                     self.shut(cx);
+                } else if console::shut(cx) {
                 } else if window.is_fullscreen() {
                     self.full_screen(window);
                 } else {
@@ -2184,20 +2195,9 @@ fn shade(angle: f32, strong: u32) -> Background {
     )
 }
 
-/// A card over the picture.
+/// A card over the picture, in the corner of the buttons that open one.
 fn floating(id: &'static str, v: f32) -> Stateful<Div> {
-    v_flex()
-        .id(id)
-        .absolute()
-        .right(px(24.))
-        .occlude()
-        .overflow_hidden()
-        .opacity(v)
-        .rounded(px(16.))
-        .bg(rgba(0x16181cf2))
-        .border_1()
-        .border_color(theme::glass())
-        .shadow_lg()
+    ui::floating(id, v).right(px(24.))
 }
 
 impl Render for Player {
@@ -2212,7 +2212,10 @@ impl Render for Player {
         if moves.iter().any(|m| m.moving()) {
             window.request_animation_frame();
         }
-        self.lift_subtitles(window.viewport_size().height.into());
+        let size = window.viewport_size();
+        let console = console::shared(cx);
+        let taken = console.as_ref().map_or(0., |c| c.read(cx).taken(size));
+        self.lift_subtitles(size.height.into(), taken);
         let bars = self.bars.now() > 0.;
         div()
             .size_full()
@@ -2227,6 +2230,8 @@ impl Render for Player {
                 d.child(self.head(window, cx))
                     .child(self.controls(window, cx))
             })
+            // Under everything that asks for an answer.
+            .children(console.map(|c| console::place(c, self.above(), size)))
             .children(self.intro_button(cx))
             .children(self.next_card(cx))
             .children(self.popup(window, cx))

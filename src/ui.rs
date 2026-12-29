@@ -6,7 +6,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants};
-use gpui_kit::component::{h_flex, Icon};
+use gpui_kit::component::{h_flex, v_flex, Icon};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -166,6 +166,21 @@ pub fn art(pictures: &Entity<Pictures>, path: Option<String>, cx: &mut App) -> D
                 )),
             }
         })
+}
+
+/// A card that floats over the page or the picture. `v`: how far it is there.
+pub fn floating(id: &'static str, v: f32) -> Stateful<Div> {
+    v_flex()
+        .id(id)
+        .absolute()
+        .occlude()
+        .overflow_hidden()
+        .opacity(v)
+        .rounded(px(16.))
+        .bg(rgba(0x16181cf2))
+        .border_1()
+        .border_color(theme::glass())
+        .shadow_lg()
 }
 
 /// How far somebody got: a line at the bottom of a picture.

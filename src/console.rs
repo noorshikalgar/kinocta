@@ -1,5 +1,5 @@
-//! The debug console: comes down from the top over any page, so the skip
-//! button and the controls of the player stay in sight.
+//! The debug console: a card at the bottom of any page. In the player it
+//! stands on the controls, like the other cards there.
 
 use std::time::Duration;
 
@@ -49,6 +49,11 @@ impl Console {
             checks: ScrollHandle::new(),
             look: Task::ready(()),
         }
+    }
+
+    /// How much of the page's height it covers.
+    pub fn taken(&self, page: Size<Pixels>) -> f32 {
+        tall(page) * self.slide.now()
     }
 
     fn is_open(&self) -> bool {
@@ -114,55 +119,45 @@ impl Console {
     }
 
     fn head(&self, cx: &mut Context<Self>) -> Div {
-        let small = |id: &'static str, icon: &str, words: &'static str, cx: &App| {
-            ui::quiet(id, cx)
-                .h(px(32.))
-                .px(px(12.))
-                .icon(ui::icon(icon))
-                .label(words)
-        };
-        let only = ui::chip("only-bad", "Only problems", self.only_bad, cx)
-            .h(px(32.))
-            .on_click(cx.listener(|this, _, _, cx| {
+        let only = ui::chip("only-bad", "Only problems", self.only_bad, cx).on_click(cx.listener(
+            |this, _, _, cx| {
                 this.only_bad = !this.only_bad;
                 this.read(true);
                 cx.notify();
-            }));
+            },
+        ));
         let (sign, words) = match self.copied {
             true => ("check", "Copied"),
-            false => ("copy", "Copy all"),
+            false => ("copy", "Copy all. No names, titles or addresses are in it"),
         };
-        let copy = small("copy-log", sign, words, cx)
-            .w(px(112.))
-            .tooltip("No names, titles, addresses or keys are in it")
-            .on_click(cx.listener(|this, _, _, cx| {
+        let copy =
+            ui::round("copy-log", sign, words, cx).on_click(cx.listener(|this, _, _, cx| {
                 let all = debug::text(this.server.as_deref());
                 cx.write_to_clipboard(ClipboardItem::new_string(all));
                 this.copied = true;
                 cx.notify();
             }));
-        let clear =
-            small("clear-log", "trash", "Clear", cx).on_click(cx.listener(|this, _, _, cx| {
+        let clear = ui::round("clear-log", "trash", "Clear the log", cx).on_click(cx.listener(
+            |this, _, _, cx| {
                 debug::clear();
                 this.read(true);
                 cx.notify();
-            }));
-        let close = ui::round("close-console", "x", "Close (F12)", cx)
+            },
+        ));
+        let close = ui::round("close-console", "x", "Close (F12 or Esc)", cx)
             .on_click(cx.listener(|this, _, _, cx| this.set(false, cx)));
         h_flex()
             .flex_shrink_0()
             .h(px(52.))
             .pl_4()
             .pr_2()
-            .gap_2()
-            .border_b_1()
-            .border_color(theme::glass())
-            .child(ui::icon("terminal").size(px(18.)))
+            .gap_1()
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
+                    .text_size(px(16.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Debug console"),
             )
@@ -173,7 +168,8 @@ impl Console {
     }
 
     /// What the server gave for the film or episode that is playing.
-    fn found(&self) -> impl IntoElement {
+    /// `narrow`: no room for two columns.
+    fn found(&self, narrow: bool) -> impl IntoElement {
         let body = match &self.playing {
             None => v_flex()
                 .text_color(theme::text_2())
@@ -204,13 +200,21 @@ impl Console {
                                 .text_color(color)
                                 .child(ui::icon(sign).size(px(16.))),
                         )
-                        .child(div().w(px(96.)).flex_shrink_0().child(c.what))
                         .child(
                             div()
+                                .flex()
                                 .flex_1()
                                 .min_w_0()
-                                .text_color(words)
-                                .child(c.words.clone()),
+                                .when(narrow, |d| d.flex_col())
+                                .when(!narrow, |d| d.gap_2())
+                                .child(div().w(px(96.)).flex_shrink_0().child(c.what))
+                                .child(
+                                    div()
+                                        .when(!narrow, |d| d.flex_1())
+                                        .min_w_0()
+                                        .text_color(words)
+                                        .child(c.words.clone()),
+                                ),
                         )
                 })),
         };
@@ -227,14 +231,16 @@ impl Console {
                     .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.checks)
-                    .p_4()
+                    .px_4()
+                    .pb_4()
+                    .pt_1()
                     .child(body),
             )
             .vertical_scrollbar(&self.checks)
     }
 
     fn log(&self, cx: &mut Context<Self>) -> AnyElement {
-        let room = div().relative().flex_1().min_w_0().h_full().py_2();
+        let room = div().relative().flex_1().min_w_0().h_full().pb_2();
         if self.lines.is_empty() {
             let words = match self.only_bad {
                 true => "No problems so far.",
@@ -243,7 +249,7 @@ impl Console {
             return room
                 .px_4()
                 .text_color(theme::text_2())
-                .child(div().py_2().child(words))
+                .child(div().pt_1().child(words))
                 .into_any_element();
         }
         let list = uniform_list(
@@ -295,41 +301,67 @@ impl Render for Console {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.slide.moving() {
             window.request_animation_frame();
+            // Whoever stands on it moves too.
+            cx.notify();
         }
         let v = self.slide.now();
         if v <= 0. {
-            return div();
+            return div().into_any_element();
         }
-        let all: f32 = window.viewport_size().height.into();
-        let tall = (all * 0.44).clamp(240., 420.);
         let body = h_flex()
             .flex_1()
             .min_h_0()
             .w_full()
             .items_start()
-            .child(self.found())
+            .child(self.found(window.viewport_size().width < px(1100.)))
             .child(self.log(cx));
-        let card = v_flex()
-            .id("console")
-            .occlude()
-            .w_full()
-            .h(px(tall))
-            .overflow_hidden()
-            .opacity(v)
-            .bg(theme::panel())
-            .border_1()
-            .border_color(theme::glass_hover())
-            .rounded(px(12.))
-            .shadow_lg()
-            .child(self.head(cx))
-            .child(body);
-        // Below the title bar: the window can still be moved and closed.
-        div()
-            .absolute()
-            .top(px(36. - 16. * (1. - v)))
+        ui::floating("console", v)
             .left_0()
-            .w_full()
-            .px_3()
-            .child(card)
+            .bottom(px(-16. * (1. - v)))
+            .size_full()
+            .child(self.head(cx))
+            .child(body)
+            .into_any_element()
     }
+}
+
+struct Shared(WeakEntity<Console>);
+
+impl Global for Shared {}
+
+/// Lets every page find the console.
+pub fn share(c: &Entity<Console>, cx: &mut App) {
+    cx.set_global(Shared(c.downgrade()));
+}
+
+pub fn shared(cx: &App) -> Option<Entity<Console>> {
+    cx.try_global::<Shared>()?.0.upgrade()
+}
+
+/// Closes it. `false` when it was not open.
+pub fn shut(cx: &mut App) -> bool {
+    match shared(cx) {
+        Some(c) if c.read(cx).is_open() => {
+            c.update(cx, |c, cx| c.set(false, cx));
+            true
+        }
+        _ => false,
+    }
+}
+
+fn tall(page: Size<Pixels>) -> f32 {
+    (f32::from(page.height) * 0.4).clamp(220., 380.)
+}
+
+/// At the bottom left. The right corner belongs to the skip button, the next
+/// episode and the other cards.
+pub fn place(c: Entity<Console>, bottom: f32, page: Size<Pixels>) -> Div {
+    let wide = (f32::from(page.width) - 488.).clamp(560., 1000.);
+    div()
+        .absolute()
+        .left(px(16.))
+        .bottom(px(bottom))
+        .w(px(wide))
+        .h(px(tall(page)))
+        .child(c)
 }

@@ -929,8 +929,10 @@ impl Browse {
             }
             "left" if m.alt => self.go_back(cx),
             "escape" => {
-                self.focus.focus(window, cx);
-                self.go_back(cx);
+                if !crate::console::shut(cx) {
+                    self.focus.focus(window, cx);
+                    self.go_back(cx);
+                }
             }
             "f5" => self.refresh(cx),
             _ => return,
