@@ -190,6 +190,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send({})
         if p == "/Items":
             if q.get("includeitemtypes") == "BoxSet": return items([] if os.environ.get("SETS") == "none" else [box(c) for c in SETS])
+            if any(s[0] == q.get("parentid") for s in SHOWS): return items([full(e) for e in episodes(next(s for s in SHOWS if s[0] == q["parentid"]))[-12:]])
             if q.get("parentid", "").startswith("c-"): return items([by_id(i) for i in next(c for c in SETS if c[0] == q["parentid"])[2]])
             if "personids" in q: return items(episodes(SHOWS[3])[:3] if q["includeitemtypes"] == "Episode" else sorted(map(film, FILMS[int(q["personids"][1:])::2]), key=lambda f: -f["ProductionYear"]))
             if q.get("filters") == "Likes": return items([by_id(i) for i in sorted(liked)])

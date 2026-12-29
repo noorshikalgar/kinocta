@@ -853,18 +853,61 @@ impl Library {
     /// The sound and subtitles last chosen for a show or film. The server keeps
     /// them, in the place it has for the wishes of apps. Nothing stays here.
     pub fn choice(&self, id: &str) -> Choice {
-        let all = self.wishes(id).unwrap_or_default();
+        self.read_choice(id).unwrap_or_default()
+    }
+
+    /// Changes the sound or the subtitles, and leaves the rest as it is.
+    pub fn choose(&self, id: &str, audio: bool, key: Option<&str>) -> Result<()> {
+        let mut c = self.read_choice(id)?;
+        let one = if audio {
+            &mut c.audio
+        } else {
+            &mut c.subtitles
+        };
+        *one = key.map(str::to_owned);
+        self.set_choice(id, &c)
+    }
+
+    /// The languages a show comes in, sound and subtitles, as its files call
+    /// them. The newest episodes and the next one are asked: a show with 1,000
+    /// episodes would take too long.
+    pub fn languages(&self, show: &str) -> Result<[Vec<String>; 2]> {
+        let mut some = self.list(&format!(
+            "/Items?parentId={}&includeItemTypes=Episode&recursive=true&sortBy=DateCreated&sortOrder=Descending&limit=12&fields=MediaSources",
+            escape(show)
+        ))?;
+        if let Ok(Some(next)) = self.next_of(show) {
+            some.extend(self.item(&next.id));
+        }
+        let voices = some.iter().flat_map(|i| &i.media_sources);
+        let voices = voices.flat_map(|s| &s.media_streams);
+        let mut l: [Vec<String>; 2] = Default::default();
+        for v in voices.filter_map(Stream::voice) {
+            let (code, l) = (lang::of(&v.key), &mut l[usize::from(!v.audio)]);
+            let known = lang::code(code).is_some();
+            if known && !l.iter().any(|c| lang::name(c) == lang::name(code)) {
+                l.push(code.to_owned());
+            }
+        }
+        for l in &mut l {
+            l.sort_by_key(|c| lang::name(c));
+        }
+        Ok(l)
+    }
+
+    pub fn read_choice(&self, id: &str) -> Result<Choice> {
+        let all = self.wishes(id)?;
         let get = |k: &str| {
             all["CustomPrefs"][k]
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
         };
-        Choice {
+        Ok(Choice {
             audio: get("audio"),
             subtitles: get("subtitles"),
             delay: get("delay").and_then(|d| d.parse().ok()).unwrap_or(0),
-        }
+        })
     }
 
     pub fn set_choice(&self, id: &str, c: &Choice) -> Result<()> {

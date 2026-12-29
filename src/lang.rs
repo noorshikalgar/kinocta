@@ -110,6 +110,23 @@ pub struct Languages {
     pub show: Show,
 }
 
+impl Languages {
+    pub fn list(&mut self, audio: bool) -> &mut Vec<String> {
+        match audio {
+            true => &mut self.audio,
+            false => &mut self.subtitles,
+        }
+    }
+
+    /// Somebody who adds a first language to read wants to see it used.
+    pub fn add(&mut self, audio: bool, code: String) {
+        if !audio && self.subtitles.is_empty() && self.show == Show::File {
+            self.show = Show::Foreign;
+        }
+        self.list(audio).push(code);
+    }
+}
+
 /// One sound or one kind of subtitles in a file.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Voice {

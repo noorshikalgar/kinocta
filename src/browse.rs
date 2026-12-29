@@ -16,7 +16,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::api::{newer, newest_version, Client, Error, Result};
-use crate::library::{Item, Kind, Library, Person, Shape, QUALITIES};
+use crate::lang::{self, Languages, Show};
+use crate::library::{Choice, Item, Kind, Library, Person, Shape, QUALITIES};
 use crate::motion::{self, Motion, QUICK, TRAVEL};
 use crate::pictures::Pictures;
 use crate::player::{Closed, Player};
@@ -167,6 +168,29 @@ impl Sift {
     }
 }
 
+const SHOWS: [(Show, &str, &str); 4] = [
+    (
+        Show::File,
+        "As the video says",
+        "Each video decides by itself.",
+    ),
+    (
+        Show::Always,
+        "Always",
+        "In the first of your languages that a video has.",
+    ),
+    (
+        Show::Foreign,
+        "For other languages",
+        "Only when the audio is not in one of the languages below.",
+    ),
+    (
+        Show::Never,
+        "Never",
+        "Until you turn them on for a show, or in the player.",
+    ),
+];
+
 /// The films and shows of one person or collection.
 struct Shelf {
     name: String,
@@ -188,6 +212,10 @@ struct Detail {
     season: Option<i64>,
     /// The seasons themselves, for the watchlist.
     seasons: Vec<Item>,
+    /// Sound and subtitles for the whole show. `None`: not known yet.
+    choice: Option<Choice>,
+    /// What there is to choose from, sound and subtitles.
+    languages: [Vec<String>; 2],
     /// The episode somebody asked to go to.
     goal: Option<String>,
     list: UniformListScrollHandle,
@@ -571,6 +599,26 @@ impl Browse {
         let (a, b) = (id.to_owned(), id.to_owned());
         self.ask(
             cx,
+            move |l| l.read_choice(&a),
+            move |this, r, _| {
+                if let (Ok(c), Some(d)) = (r, this.details.get_mut(&b)) {
+                    d.choice = Some(c);
+                }
+            },
+        );
+        let (a, b) = (id.to_owned(), id.to_owned());
+        self.ask(
+            cx,
+            move |l| l.languages(&a),
+            move |this, r, _| {
+                if let (Ok(l), Some(d)) = (r, this.details.get_mut(&b)) {
+                    d.languages = l;
+                }
+            },
+        );
+        let (a, b) = (id.to_owned(), id.to_owned());
+        self.ask(
+            cx,
             move |l| l.seasons(&a),
             move |this, r, _| {
                 if let (Ok(l), Some(d)) = (r, this.details.get_mut(&b)) {
@@ -735,6 +783,8 @@ impl Browse {
             rows: Default::default(),
             season: None,
             seasons: vec![],
+            choice: None,
+            languages: Default::default(),
             goal: None,
             list: UniformListScrollHandle::new(),
             strip: ScrollHandle::new(),
@@ -1039,6 +1089,21 @@ impl Browse {
                 self.like(&i, cx)
             }
             "back" => self.go_back(cx),
+            "languages" | "show in japanese" | "show as in settings" => {
+                let Page::Item(id) = self.page.clone() else {
+                    panic!()
+                };
+                assert!(self.details[&id].choice.is_some(), "loaded");
+                assert_eq!(
+                    self.details[&id].languages,
+                    [vec!["eng", "jpn"], vec!["eng"]]
+                );
+                match to {
+                    "show in japanese" => self.choose(&id, true, Some("jpn|".into()), cx),
+                    "show as in settings" => self.choose(&id, true, None, cx),
+                    _ => {}
+                }
+            }
             "collections" => {
                 let any = self.collections.ready().is_some_and(|l| !l.is_empty());
                 assert!(any, "Home knows them, so the tab is there");
@@ -2184,6 +2249,107 @@ impl Browse {
             .into_any_element()
     }
 
+    fn choose(&mut self, show: &str, audio: bool, key: Option<String>, cx: &mut Context<Self>) {
+        fn one(c: &mut Choice, audio: bool) -> &mut Option<String> {
+            match audio {
+                true => &mut c.audio,
+                false => &mut c.subtitles,
+            }
+        }
+        let Some(c) = self.details.get_mut(show).and_then(|d| d.choice.as_mut()) else {
+            return;
+        };
+        let before = std::mem::replace(one(c, audio), key.clone());
+        let (a, b) = (show.to_owned(), show.to_owned());
+        self.ask(
+            cx,
+            move |l| l.choose(&a, audio, key.as_deref()),
+            move |this, r, _| {
+                if let Err(e) = r {
+                    let d = this.details.get_mut(&b);
+                    if let Some(c) = d.and_then(|d| d.choice.as_mut()) {
+                        *one(c, audio) = before;
+                    }
+                    this.complain(e);
+                }
+            },
+        );
+        cx.notify();
+    }
+
+    /// The sound or the subtitles of a whole show.
+    fn language_menu(
+        &self,
+        show: &str,
+        d: &Detail,
+        audio: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (id, icon, what) = match audio {
+            true => ("show-audio", "audio-lines", "Audio"),
+            false => ("show-subtitles", "captions", "Subtitles"),
+        };
+        let now = d.choice.as_ref().and_then(|c| match audio {
+            true => c.audio.clone(),
+            false => c.subtitles.clone(),
+        });
+        let words = match now.as_deref() {
+            None => what.to_owned(),
+            Some("no") => "Off".into(),
+            Some(k) => lang::name(lang::of(k)),
+        };
+        // A track without a language, chosen in the player.
+        let words = if words.is_empty() {
+            "Chosen track".into()
+        } else {
+            words
+        };
+        let tip = match &now {
+            None => format!("{what} for this show: as in Settings"),
+            Some(_) => format!("{what} for this show: {words}"),
+        };
+        let mut all: Vec<(String, Option<String>)> = vec![("As in Settings".into(), None)];
+        if !audio {
+            all.push(("Off".into(), Some("no".into())));
+        }
+        let codes = d.languages[usize::from(!audio)].iter();
+        all.extend(codes.map(|c| (lang::name(c), Some(format!("{c}|")))));
+        if now.is_some() && !all.iter().any(|a| a.0 == words) {
+            all.push((words.clone(), now.clone()));
+        }
+        let chosen = now.is_some();
+        let (this, show) = (cx.entity().downgrade(), show.to_owned());
+        tool(id, icon, words.clone(), cx)
+            .h(px(40.))
+            .px(px(10.))
+            .flex_1()
+            .min_w_0()
+            .when(chosen, |b| b.border_1().border_color(theme::text_2()))
+            .disabled(d.choice.is_none())
+            .tooltip(tip)
+            .dropdown_menu(move |mut m, _, _| {
+                m = m.min_w(px(200.)).max_h(px(420.)).scrollable(true);
+                for (name, key) in &all {
+                    let on = match key {
+                        None => !chosen,
+                        Some(_) => chosen && *name == words,
+                    };
+                    let (this, show, key) = (this.clone(), show.clone(), key.clone());
+                    m = m.item(PopupMenuItem::new(name.clone()).checked(on).on_click(
+                        move |_, _, cx| {
+                            // The one that is on may be a certain track.
+                            if !on {
+                                let _ = this.update(cx, |this, cx| {
+                                    this.choose(&show, audio, key.clone(), cx)
+                                });
+                            }
+                        },
+                    ));
+                }
+                m
+            })
+    }
+
     fn detail(&self, id: &str, window: &Window, cx: &mut Context<Self>) -> Div {
         let d = &self.details[id];
         let i = &d.item;
@@ -2324,6 +2490,17 @@ impl Browse {
                             }),
                     ),
             )
+            .when(show, |v| {
+                v.child(
+                    h_flex()
+                        .mt_3()
+                        .w_full()
+                        .max_w(px(340.))
+                        .gap_2()
+                        .child(self.language_menu(id, d, true, cx))
+                        .child(self.language_menu(id, d, false, cx)),
+                )
+            })
             .when(!show, |v| {
                 v.child(
                     div()
@@ -2733,8 +2910,125 @@ impl Browse {
             .on_click(cx.listener(move |this, _, w, cx| this.play(c.clone(), None, w, cx)))
     }
 
+    /// A button that adds a language to a list.
+    fn add_language(&self, audio: bool, now: &Languages, cx: &mut Context<Self>) -> AnyElement {
+        let list = if audio { &now.audio } else { &now.subtitles };
+        let left: Vec<_> = lang::ALL
+            .iter()
+            .filter(|l| !list.iter().any(|c| c == l.0[0]))
+            .map(|l| (l.0[0], l.1))
+            .collect();
+        let this = cx.entity().downgrade();
+        let id = if audio { "add-audio" } else { "add-subtitles" };
+        tool(id, "plus", "Add a language".into(), cx)
+            .dropdown_menu(move |mut m, _, _| {
+                m = m.min_w(px(200.)).max_h(px(420.)).scrollable(true);
+                for (code, name) in &left {
+                    let (this, code) = (this.clone(), code.to_string());
+                    m = m.item(PopupMenuItem::new(*name).on_click(move |_, _, cx| {
+                        let code = code.clone();
+                        settings::change(cx, move |s| s.languages.add(audio, code));
+                        let _ = this.update(cx, |_, cx| cx.notify());
+                    }));
+                }
+                m
+            })
+            .into_any_element()
+    }
+
+    /// The chosen languages in their order.
+    fn languages(&self, audio: bool, now: &Languages, cx: &mut Context<Self>) -> Option<Div> {
+        let list = if audio { &now.audio } else { &now.subtitles };
+        if list.is_empty() {
+            return None;
+        }
+        let what = if audio { "audio" } else { "subtitles" };
+        let pills = list.iter().enumerate().map(|(n, code)| {
+            let id = |k: &str| SharedString::from(format!("{what}-{k}-{code}"));
+            let name = lang::name(code);
+            h_flex()
+                .h(px(40.))
+                .pl(px(14.))
+                .pr(px(2.))
+                .gap_1()
+                .rounded(px(20.))
+                .bg(theme::glass())
+                .child(
+                    div()
+                        .text_color(theme::text_2())
+                        .child(format!("{}", n + 1)),
+                )
+                .child(
+                    div()
+                        .px_1()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(name.clone()),
+                )
+                .when(n > 0, |d| {
+                    d.child(
+                        ui::round(id("up"), "chevron-left", &format!("Prefer {name} more"), cx)
+                            .size(px(36.))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                settings::change(cx, |s| s.languages.list(audio).swap(n - 1, n));
+                                cx.notify();
+                            })),
+                    )
+                })
+                .child(
+                    ui::round(id("off"), "x", &format!("Take {name} off"), cx)
+                        .size(px(36.))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            settings::change(cx, |s| {
+                                s.languages.list(audio).remove(n);
+                            });
+                            cx.notify();
+                        })),
+                )
+        });
+        Some(h_flex().pb_4().gap_2().flex_wrap().children(pills))
+    }
+
+    /// When subtitles are shown.
+    fn when_subtitles(&self, now: Show, cx: &mut Context<Self>) -> AnyElement {
+        let words = SHOWS.iter().find(|s| s.0 == now).unwrap().1;
+        let this = cx.entity().downgrade();
+        tool("when-subtitles", "chevron-down", words.into(), cx)
+            .dropdown_menu(move |mut m, _, _| {
+                m = m.min_w(px(220.));
+                for (show, words, _) in SHOWS {
+                    let this = this.clone();
+                    m = m.item(PopupMenuItem::new(words).checked(show == now).on_click(
+                        move |_, _, cx| {
+                            settings::change(cx, |s| s.languages.show = show);
+                            let _ = this.update(cx, |_, cx| cx.notify());
+                        },
+                    ));
+                }
+                m
+            })
+            .into_any_element()
+    }
+
     fn settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let now = settings::get(cx);
+        let spoken = &now.languages;
+        let audio_words = match spoken.audio.len() {
+            0 => "Each video decides by itself. Add a language to decide for all.",
+            1 => "Played when a video has it. If not, the video decides.",
+            _ => "The first of these that a video has is played.",
+        };
+        let show = spoken.show;
+        let waits = matches!(show, Show::Always | Show::Foreign) && spoken.subtitles.is_empty();
+        let show_words = match waits {
+            true => "Add a subtitle language below, until then each video decides.",
+            false => SHOWS.iter().find(|s| s.0 == show).unwrap().2,
+        };
+        let read_words = match (spoken.subtitles.len(), show) {
+            (0, _) => "The languages you like to read.",
+            (_, Show::File | Show::Never) => "Not used with the choice above.",
+            (1, _) => "Shown when a video has it. If not, the video decides.",
+            _ => "The first of these that a video has is shown.",
+        };
         let part = |words: &'static str| {
             div()
                 .mt_8()
@@ -2858,7 +3152,25 @@ impl Browse {
                 |s, on| s.skip_recaps = on,
                 cx,
             ))
+            .child(part("Audio"))
+            .child(line(
+                "Languages".into(),
+                audio_words.into(),
+                self.add_language(true, spoken, cx),
+            ))
+            .children(self.languages(true, spoken, cx))
             .child(part("Subtitles"))
+            .child(line(
+                "Show them".into(),
+                show_words.into(),
+                self.when_subtitles(show, cx),
+            ))
+            .child(line(
+                "Languages".into(),
+                read_words.into(),
+                self.add_language(false, spoken, cx),
+            ))
+            .children(self.languages(false, spoken, cx))
             .child(line(
                 "Size".into(),
                 "For everything you watch on this computer.".into(),
@@ -3165,7 +3477,7 @@ fn tool(id: &'static str, icon: &str, words: String, cx: &App) -> Button {
 /// The text counts as four lines always, so nothing jumps when it arrives.
 fn show_poster(tall: f32, column: f32) -> f32 {
     const BARS: f32 = 88.;
-    const TEXT: f32 = 404.;
+    const TEXT: f32 = 456.;
     ((tall - BARS - TEXT) / 1.5).clamp(180., 340.).min(column)
 }
 

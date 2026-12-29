@@ -263,6 +263,13 @@ impl State {
             "/Items/p1" | "/Items/c1" => (200, json!({"Id": &path[7..], "Overview": "Known."}).to_string()),
             "/Items" if query.contains("Types=BoxSet") => list(vec![json!({"Id": "c1", "Name": "The films", "Type": "BoxSet"})]),
             "/Items" if query.contains("parentId=c1") => list(vec![film(1), film(2)]),
+            "/Items" if query.contains("parentId=long") => {
+                let mut e = episode(1112);
+                let stream = |kind: &str, l: &str| json!({"Type": kind, "Index": 1, "Language": l});
+                e["MediaSources"] = json!([{"Id": "e", "MediaStreams": [stream("Audio", "jpn"), stream("Audio", "eng"),
+                    stream("Audio", "en"), stream("Audio", "und"), stream("Subtitle", "eng")]}]);
+                list(vec![e])
+            }
             "/Items" if query.contains("searchTerm") => list(vec![film(2)]),
             "/Items" if query.contains("Types=Movie") => list(vec![film(1), film(2)]),
             "/Items" => list(vec![show]),

@@ -4,6 +4,7 @@ use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 
 use crate::connect::ASK_EVERY;
 use crate::fake::Fake;
+use crate::library::Choice;
 use crate::session::Store;
 use crate::shell::Shell;
 
@@ -313,6 +314,36 @@ fn makes_a_first_watchlist_and_undoes_a_slip(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn picks_a_language_for_a_whole_show(cx: &mut TestAppContext) {
+    let (fake, _dir, mut app) = signed_in(cx);
+    let b = app.shell.read_with(&app.cx, |s, _| s.browse());
+    let l = b.read_with(&app.cx, |b, _| b.test_library());
+    // The player kept these before.
+    let before = Choice {
+        audio: None,
+        subtitles: Some("eng|Full".into()),
+        delay: 5,
+    };
+    l.set_choice("long", &before).unwrap();
+    app.go("shows");
+    app.go("first show");
+    app.go("languages");
+    app.go("show in japanese");
+    let after = Choice {
+        audio: Some("jpn|".into()),
+        ..before.clone()
+    };
+    assert_eq!(l.choice("long"), after, "the rest stays");
+    app.go("show as in settings");
+    assert_eq!(l.choice("long"), before);
+
+    fake.set(|s| s.broken = true);
+    app.go("show in japanese");
+    fake.set(|s| s.broken = false);
+    assert_eq!(l.choice("long"), before);
+}
+
+#[gpui::test]
 fn follows_an_actor_and_a_collection_and_comes_back(cx: &mut TestAppContext) {
     let (_fake, _dir, mut app) = signed_in(cx);
     app.go("films");
@@ -362,7 +393,6 @@ fn filters_leave_a_way_back(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn the_server_remembers_sound_and_subtitles(cx: &mut TestAppContext) {
-    use crate::library::Choice;
     let (fake, _dir, app) = signed_in(cx);
     let b = app.shell.read_with(&app.cx, |s, _| s.browse());
     let l = b.read_with(&app.cx, |b, _| b.test_library());
@@ -432,7 +462,6 @@ fn keys_work_after_the_focused_thing_is_gone(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_smaller_copy_has_the_language_of_last_time(cx: &mut TestAppContext) {
     use crate::api::Error;
-    use crate::library::Choice;
     let (fake, _dir, app) = signed_in(cx);
     let b = app.shell.read_with(&app.cx, |s, _| s.browse());
     let l = b.read_with(&app.cx, |b, _| b.test_library());

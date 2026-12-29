@@ -422,10 +422,12 @@ mod tests {
         assert_eq!(store.settings(), s);
 
         // From another version, or changed by hand.
-        let odd = br#"{"quality": 99, "subtitle_size": 900, "new_thing": true}"#;
+        let odd = br#"{"quality": 99, "subtitle_size": 900, "new_thing": true,
+            "languages": {"audio": ["ja", "jpn", "no such", "eng"]}}"#;
         std::fs::write(store.settings_path(), odd).unwrap();
         let s = store.settings().sound();
         assert_eq!((s.quality, s.subtitle_size, s.play_next), (0, 200, true));
+        assert_eq!(s.languages.audio, ["jpn", "eng"]);
 
         store.device_id();
         store.erase();
