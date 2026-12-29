@@ -41,7 +41,9 @@ impl Pictures {
     pub fn new(client: Client, cx: &mut Context<Self>) -> Self {
         let queue: Queue = Arc::default();
         let (tx, rx) = async_channel::unbounded();
-        for _ in 0..WORKERS {
+        // The test clock allows no threads of our own, not even their end.
+        let workers = if cfg!(test) { 0 } else { WORKERS };
+        for _ in 0..workers {
             let (queue, client, tx) = (queue.clone(), client.clone(), tx.clone());
             std::thread::spawn(move || loop {
                 let path = {
