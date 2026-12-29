@@ -66,6 +66,10 @@ fn main() {
         return measure::collections();
     }
     #[cfg(debug_assertions)]
+    if std::env::args().any(|a| a == "--chapters") {
+        return measure::chapters();
+    }
+    #[cfg(debug_assertions)]
     if std::env::args().any(|a| a == "--marks") {
         return measure::marks();
     }

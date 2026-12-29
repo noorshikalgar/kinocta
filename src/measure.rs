@@ -341,6 +341,47 @@ pub fn collections() {
     }
 }
 
+/// How many films and episodes have chapters, and in how many languages they
+/// come. Only reads, and prints numbers, no names.
+pub fn chapters() {
+    let Some(l) = library() else { return };
+    for kind in ["Movie", "Episode"] {
+        let path = format!(
+            "/Items?userId={}&includeItemTypes={kind}&recursive=true&sortBy=Random&limit=100&fields=Chapters,MediaStreams",
+            l.user
+        );
+        let v = match l.client.get::<Value>(&path) {
+            Ok(v) => v,
+            Err(e) => {
+                println!("{kind}: {e:?}");
+                continue;
+            }
+        };
+        let all = v["Items"].as_array().cloned().unwrap_or_default();
+        let many = |i: &&Value| i["Chapters"].as_array().map_or(0, Vec::len) > 1;
+        let sounds = |i: &&Value| {
+            let l = i["MediaStreams"].as_array().cloned().unwrap_or_default();
+            l.iter().filter(|s| s["Type"] == "Audio").count() > 1
+        };
+        println!(
+            "{kind}: {} asked, {} with chapters, {} with more than one sound track",
+            all.len(),
+            all.iter().filter(many).count(),
+            all.iter().filter(sounds).count()
+        );
+        // The list may leave chapters out: ask for some one by one.
+        let mut one = 0;
+        for i in all.iter().take(20) {
+            let id = i["Id"].as_str().unwrap_or_default();
+            let i = l
+                .client
+                .get::<Value>(&format!("/Items/{id}?userId={}", l.user));
+            one += usize::from(i.is_ok_and(|i| many(&&i)));
+        }
+        println!("  of the first 20, asked one by one: {one} with chapters");
+    }
+}
+
 /// Which episodes and films have marks for the opening and the credits, among
 /// those somebody is likely to watch next. Only reads.
 pub fn marks() {
