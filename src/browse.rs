@@ -732,7 +732,8 @@ impl Browse {
             if d.item.id == id {
                 f(&mut d.item);
             }
-            d.seasons.iter_mut().filter(|s| s.id == id).for_each(&f);
+            let all = d.seasons.iter_mut().chain(&mut d.similar);
+            all.filter(|s| s.id == id).for_each(&f);
             if let Some(n) = d.next.as_mut().filter(|n| n.id == id) {
                 f(n);
             }
@@ -807,7 +808,7 @@ impl Browse {
             move |l| l.set_liked(&q, on),
             move |this, r, cx| match r {
                 Ok(()) if this.page == Page::Watchlist => {}
-                Ok(()) => this.load_home(cx),
+                Ok(()) => this.load_row(WATCHLIST, cx),
                 Err(e) => {
                     if let (true, Load::Ready(l)) = (added, &mut this.rows[WATCHLIST]) {
                         Arc::make_mut(l).retain(|i| i.id != id);
@@ -1179,6 +1180,36 @@ impl Browse {
             )
     }
 
+    /// Puts a card on the watchlist or takes it off. It shows under the mouse,
+    /// on what is on the list, and always on the page of the watchlist.
+    fn keep_button(&self, i: &Item, cx: &mut Context<Self>) -> Div {
+        let (icon, tip) = match i.liked() {
+            true => ("bookmark-check", "Take it off the watchlist"),
+            false => ("bookmark-plus", "Put it on the watchlist"),
+        };
+        let here = self.page == Page::Watchlist;
+        let item = i.clone();
+        div()
+            .absolute()
+            .top(px(6.))
+            .left(px(6.))
+            .rounded(px(18.))
+            .bg(rgba(0x000000c0))
+            .when(!here && !i.liked(), |d| {
+                d.opacity(0.).group_hover("card", |s| s.opacity(1.))
+            })
+            .child(
+                ui::round("keep", icon, tip, cx)
+                    .size(px(36.))
+                    // Elsewhere the keyboard finds it on the page of the item.
+                    .tab_stop(here)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.like(&item, cx)
+                    })),
+            )
+    }
+
     fn card(
         &self,
         id: impl Into<ElementId>,
@@ -1238,6 +1269,7 @@ impl Browse {
                     .border_color(rgba(0xffffff00))
                     .group_hover("card", |s| s.border_color(theme::text()))
                     .when_some(i.progress(), |d, p| d.child(ui::progress(p)))
+                    .child(self.keep_button(i, cx))
                     .when(i.user_data.played, |d| {
                         d.child(
                             div()
@@ -1626,34 +1658,6 @@ impl Browse {
             .into_any_element()
     }
 
-    /// A card with a button that puts it on the watchlist or takes it off.
-    fn keepable(&self, from: &str, i: &Item, shape: Shape, cx: &mut Context<Self>) -> Div {
-        let id = |what: &str| SharedString::from(format!("{from}-{what}-{}", i.id));
-        let (icon, tip) = match i.liked() {
-            true => ("bookmark-check", "Take it off the watchlist"),
-            false => ("bookmark-plus", "Put it on the watchlist"),
-        };
-        let item = i.clone();
-        div()
-            .relative()
-            .flex_shrink_0()
-            .child(self.card(id("card"), i, shape, cx))
-            .child(
-                div()
-                    .absolute()
-                    .top(px(8.))
-                    .left(px(8.))
-                    .occlude()
-                    .rounded(px(18.))
-                    .bg(rgba(0x000000c0))
-                    .child(
-                        ui::round(id("keep"), icon, tip, cx)
-                            .size(px(36.))
-                            .on_click(cx.listener(move |this, _, _, cx| this.like(&item, cx))),
-                    ),
-            )
-    }
-
     /// What somebody wants to watch, and ideas while that is little.
     fn watchlist(&self, cx: &mut Context<Self>) -> AnyElement {
         let list = match &self.rows[WATCHLIST] {
@@ -1677,7 +1681,7 @@ impl Browse {
             let l: Vec<_> = l
                 .iter()
                 .filter(|i| (i.kind == Kind::Episode) == episodes)
-                .map(|i| self.keepable(from, i, shape, cx))
+                .map(|i| self.card(SharedString::from(format!("{from}-{}", i.id)), i, shape, cx))
                 .collect();
             (!l.is_empty()).then(|| {
                 h_flex()
