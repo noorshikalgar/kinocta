@@ -347,6 +347,7 @@ fn the_server_remembers_sound_and_subtitles(cx: &mut TestAppContext) {
     let c = Choice {
         audio: Some("jpn|Stereo".into()),
         subtitles: Some("no".into()),
+        delay: -12,
     };
     l.set_choice("long", &c).unwrap();
     assert_eq!(l.choice("long"), c);
@@ -414,7 +415,7 @@ fn a_smaller_copy_has_the_language_of_last_time(cx: &mut TestAppContext) {
     let l = b.read_with(&app.cx, |b, _| b.test_library());
     let want = |audio: &str| Choice {
         audio: Some(audio.into()),
-        subtitles: None,
+        ..Default::default()
     };
     let p = l.playable("f2", 0, &want("jpn|")).unwrap();
     assert!(p.url.contains("static=true"), "{}", p.url);

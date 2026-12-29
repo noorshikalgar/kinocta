@@ -117,7 +117,9 @@ pub struct Player {
     quality: usize,
     smaller: Option<Smaller>,
     subtitle_size: i32,
-    subtitle_delay: i32,
+    /// A choice the server has not heard of yet, and for what it is.
+    unkept: Option<(String, Choice)>,
+    keeping: Task<()>,
     facts: Facts,
     facts_at: Instant,
     /// What the server says about the file, and about the copy it makes.
@@ -311,7 +313,8 @@ impl Player {
             quality: settings::get(cx).quality,
             smaller: None,
             subtitle_size: settings::get(cx).subtitle_size,
-            subtitle_delay: 0,
+            unkept: None,
+            keeping: Task::ready(()),
             facts: vec![],
             facts_at: Instant::now(),
             file: serde_json::Value::Null,
@@ -411,6 +414,7 @@ impl Player {
         }
         let (library, id) = (self.library.clone(), self.item().id.clone());
         let (whole, quality, carry) = (self.whole(), self.quality, self.carry.clone());
+        let unkept = self.unkept.take();
         self.smaller = None;
         self.file = serde_json::Value::Null;
         (self.work, self.asked_at) = (None, None);
@@ -419,6 +423,9 @@ impl Player {
             let r = cx
                 .background_executor()
                 .spawn(async move {
+                    if let Some((whole, choice)) = unkept {
+                        let _ = library.set_choice(&whole, &choice);
+                    }
                     let choice = library.choice(&whole);
                     let want = carry.unwrap_or_else(|| choice.clone());
                     (
@@ -675,6 +682,7 @@ impl Player {
 
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.leave(false);
+        self.keep_now(cx);
         if window.is_fullscreen() {
             window.toggle_fullscreen();
         }
@@ -701,6 +709,7 @@ impl Player {
                     self.report("");
                     let size = self.subtitle_size as f32 / 100.;
                     self.set("sub-scale", &format!("{size:.2}"));
+                    self.set_delay();
                     if self.smaller.is_none() {
                         for s in &self.subtitles {
                             self.run(&["sub-add", &s.url, "auto", &s.name, &s.lang]);
@@ -1032,6 +1041,7 @@ impl Player {
         match self.state {
             State::Playing => {
                 self.carry = Some(Choice {
+                    delay: self.choice.delay,
                     audio: on(true).map(|t| t.key.clone()),
                     subtitles: Some(on(false).map_or("no".into(), |t| t.key.clone())),
                 })
@@ -1941,7 +1951,7 @@ impl Player {
                         .on_click(bigger),
                 )
         };
-        let delay = match self.subtitle_delay {
+        let delay = match self.choice.delay {
             0 => "0 s".to_owned(),
             d => format!("{:+.1} s", d as f32 / 10.),
         };
@@ -1968,21 +1978,59 @@ impl Player {
                 (0, 1),
                 cx,
             ))
+            .child(
+                div()
+                    .px_4()
+                    .pb_2()
+                    .text_size(px(ts::SMALL))
+                    .text_color(theme::text_2())
+                    .child(match self.item().series_id {
+                        Some(_) => "The timing is kept for every episode of this show.",
+                        None => "The timing is kept for this film.",
+                    }),
+            )
     }
 
     fn adjust_subtitles(&mut self, size: i32, delay: i32, cx: &mut Context<Self>) {
         self.subtitle_size = (self.subtitle_size + size).clamp(50, 200);
         let size = self.subtitle_size;
         settings::change(cx, |s| s.subtitle_size = size);
-        self.subtitle_delay = (self.subtitle_delay + delay).clamp(-300, 300);
         self.set(
             "sub-scale",
             &format!("{:.2}", self.subtitle_size as f32 / 100.),
         );
+        if delay == 0 {
+            return;
+        }
+        self.choice.delay = (self.choice.delay + delay).clamp(-300, 300);
+        self.set_delay();
+        // One message for a row of presses.
+        self.unkept = Some((self.whole(), self.choice.clone()));
+        self.keeping = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(600))
+                .await;
+            let _ = this.update(cx, |this, cx| this.keep_now(cx));
+        });
+    }
+
+    fn set_delay(&self) {
         self.set(
             "sub-delay",
-            &format!("{:.1}", self.subtitle_delay as f32 / 10.),
+            &format!("{:.1}", self.choice.delay as f32 / 10.),
         );
+    }
+
+    fn keep_now(&mut self, cx: &mut Context<Self>) {
+        if let Some((whole, choice)) = self.unkept.take() {
+            let library = self.library.clone();
+            // Only a convenience: the timing works now even if this fails.
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = library.set_choice(&whole, &choice);
+                })
+                .detach();
+        }
     }
 
     fn info(&self, cx: &mut Context<Self>) -> Div {
@@ -2082,6 +2130,8 @@ impl Player {
             *one = Some(key.clone());
         }
         let (library, whole, choice) = (self.library.clone(), self.whole(), self.choice.clone());
+        // This takes the timing along.
+        self.unkept = None;
         let keep = cx.background_executor().spawn(async move {
             // Only a convenience: the choice works now even if this fails.
             let _ = library.set_choice(&whole, &choice);

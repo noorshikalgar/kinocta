@@ -455,11 +455,14 @@ pub const QUALITIES: [Quality; 4] = [
     },
 ];
 
-/// "language|title" of a track, or "no" for none. `None`: never chosen.
+/// What somebody chose for a show or film. "language|title" of a track, or "no"
+/// for none. `None`: never chosen.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Choice {
     pub audio: Option<String>,
     pub subtitles: Option<String>,
+    /// How much later the subtitles come, in tenths of a second.
+    pub delay: i32,
 }
 
 /// A client that asks as one person.
@@ -759,6 +762,7 @@ impl Library {
         Choice {
             audio: get("audio"),
             subtitles: get("subtitles"),
+            delay: get("delay").and_then(|d| d.parse().ok()).unwrap_or(0),
         }
     }
 
@@ -767,6 +771,7 @@ impl Library {
         for (k, v) in [("audio", &c.audio), ("subtitles", &c.subtitles)] {
             all["CustomPrefs"][k] = json!(v.as_deref().unwrap_or(""));
         }
+        all["CustomPrefs"]["delay"] = json!(c.delay.to_string());
         self.client.tell(&self.wishes_at(id), all)
     }
 
