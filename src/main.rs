@@ -62,6 +62,10 @@ fn main() {
         return measure::session();
     }
     #[cfg(debug_assertions)]
+    if std::env::args().any(|a| a == "--collections") {
+        return measure::collections();
+    }
+    #[cfg(debug_assertions)]
     if std::env::args().any(|a| a == "--marks") {
         return measure::marks();
     }

@@ -293,6 +293,54 @@ pub fn session() {
     }
 }
 
+/// Whether the server gives this person collections, and in which way. Only
+/// reads, and prints numbers, no names.
+pub fn collections() {
+    let Some(l) = library() else { return };
+    let ask = |what: &str, path: &str| -> Option<Value> {
+        let path = format!("{path}userId={}", l.user);
+        match l.client.get::<Value>(&path) {
+            Ok(v) => {
+                let n = v["Items"].as_array().map_or(0, Vec::len);
+                println!("{what}: {n}");
+                Some(v)
+            }
+            Err(e) => {
+                println!("{what}: {e:?}");
+                None
+            }
+        }
+    };
+    match l.collections() {
+        Ok(all) => {
+            println!("as the app asks: {}", all.len());
+            for c in all.iter().take(5) {
+                let n = l.collection(&c.id).map(|l| l.len());
+                println!("  one of them, {:?}: {n:?} inside", c.kind);
+            }
+        }
+        Err(e) => println!("as the app asks: {e:?}"),
+    }
+    ask(
+        "BoxSet, plain",
+        "/Items?includeItemTypes=BoxSet&recursive=true&",
+    );
+    ask(
+        "Playlist",
+        "/Items?includeItemTypes=Playlist&recursive=true&",
+    );
+    let Some(views) = ask("libraries", "/UserViews?") else {
+        return;
+    };
+    for v in views["Items"].as_array().into_iter().flatten() {
+        let id = v["Id"].as_str().unwrap_or_default();
+        println!("- library of {}", v["CollectionType"]);
+        ask("  things in it", &format!("/Items?parentId={id}&"));
+        let sets = format!("/Items?parentId={id}&includeItemTypes=BoxSet&recursive=true&");
+        ask("  collections in it", &sets);
+    }
+}
+
 /// Which episodes and films have marks for the opening and the credits, among
 /// those somebody is likely to watch next. Only reads.
 pub fn marks() {

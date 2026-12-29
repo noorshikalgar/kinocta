@@ -323,8 +323,7 @@ fn follows_an_actor_and_a_collection_and_comes_back(cx: &mut TestAppContext) {
 
     assert_eq!(app.go("collections"), "collections 1");
     assert_eq!(app.go("first collection"), "The films: Film 1, Film 2");
-    app.go("back");
-    assert_eq!(app.go("back"), "films 2");
+    assert_eq!(app.go("back"), "collections 1");
 }
 
 #[gpui::test]

@@ -327,7 +327,7 @@ impl Browse {
             focus,
             _watch: watch,
         };
-        this.load_home(cx);
+        this.arrive(cx);
         if settings::get(cx).check_updates {
             this.look_for_update(cx);
         }
@@ -652,7 +652,7 @@ impl Browse {
             return;
         }
         match &page {
-            Page::Item(_) | Page::Search | Page::Settings | Page::Collections | Page::Shelf(_) => {
+            Page::Item(_) | Page::Search | Page::Settings | Page::Shelf(_) => {
                 self.back.push(self.page.clone())
             }
             _ => self.back.clear(),
@@ -667,11 +667,12 @@ impl Browse {
     fn arrive(&mut self, cx: &mut Context<Self>) {
         self.note = None;
         match self.page.clone() {
-            Page::Home => self.load_home(cx),
-            Page::Films => {
-                self.load_all(Kind::Movie, cx);
+            Page::Home => {
+                self.load_home(cx);
+                // Its tab is there when the server has any.
                 self.load_collections(cx)
             }
+            Page::Films => self.load_all(Kind::Movie, cx),
             Page::Collections => self.load_collections(cx),
             Page::Shelf(id) => self.load_shelf(&id, cx),
             Page::Shows => self.load_all(Kind::Series, cx),
@@ -1038,7 +1039,11 @@ impl Browse {
                 self.like(&i, cx)
             }
             "back" => self.go_back(cx),
-            "collections" => self.open_page(Page::Collections, cx),
+            "collections" => {
+                let any = self.collections.ready().is_some_and(|l| !l.is_empty());
+                assert!(any, "Home knows them, so the tab is there");
+                self.open_page(Page::Collections, cx)
+            }
             "first collection" => {
                 let i = self.collections.ready().unwrap()[0].clone();
                 self.open(i, window, cx)
@@ -1199,9 +1204,14 @@ impl Browse {
             .child(tab("films", "Films", Page::Films, cx))
             .child(tab("shows", "Shows", Page::Shows, cx))
             .child(tab("watchlist-tab", "Watchlist", Page::Watchlist, cx))
+            .when(
+                self.collections.ready().is_some_and(|l| !l.is_empty()),
+                |d| d.child(tab("collections-tab", "Collections", Page::Collections, cx)),
+            )
             .child(div().flex_1())
+            // Narrower in a small window, where the tabs need the room.
             .child(
-                div().w(px(220.)).child(
+                div().w(px(220.)).min_w(px(120.)).flex_shrink_1().child(
                     Styled::h(Input::new(&self.query), px(36.))
                         .cleanable(true)
                         .prefix(ui::icon("search").size(px(16.))),
@@ -1814,9 +1824,21 @@ impl Browse {
             Load::Wait => Arc::default(),
             Load::Ready(l) => l.clone(),
         };
+        let words = match l.len() {
+            0 => String::new(),
+            1 => "1 collection".into(),
+            n => format!("{n} collections"),
+        };
         v_flex()
             .size_full()
-            .child(section("Collections"))
+            .child(
+                h_flex()
+                    .h(px(52.))
+                    .px_6()
+                    .flex_shrink_0()
+                    .text_color(theme::text_2())
+                    .child(words),
+            )
             .child(self.tiles("collections", l, &self.grids[2], window, cx))
             .into_any_element()
     }
@@ -2084,18 +2106,6 @@ impl Browse {
                     .flex_1()
                     .text_color(theme::text_2())
                     .child(format!("{left} {what}")),
-            )
-            .when(
-                n == 0 && self.collections.ready().is_some_and(|l| !l.is_empty()),
-                |d| {
-                    d.child(
-                        tool("collections", "layers", "Collections".into(), cx)
-                            .tooltip("Films that belong together")
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.open_page(Page::Collections, cx)),
-                            ),
-                    )
-                },
             )
             .child(
                 match now.unwatched {
