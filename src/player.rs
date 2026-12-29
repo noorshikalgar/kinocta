@@ -12,8 +12,11 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::api::{Error, Result};
+use crate::debug::{self, Check, Got};
 use crate::details::{self, Facts};
-use crate::library::{Beside, Choice, Item, Library, Playable, Shape, Smaller, Strip, QUALITIES};
+use crate::library::{
+    Beside, Choice, Item, Kind, Library, Mark, Playable, Shape, Smaller, Strip, QUALITIES,
+};
 use crate::media;
 use crate::motion::{Motion, QUICK};
 use crate::mpv::{pane, Event, Mpv, Rect, Track};
@@ -79,7 +82,9 @@ pub struct Player {
     skipped: bool,
     state: State,
     source: String,
-    marks: Vec<(bool, f64, f64)>,
+    /// Parts of the film the server knows the times of.
+    marks: Result<Vec<Mark>>,
+    in_intro: bool,
     position: f64,
     length: f64,
     paused: bool,
@@ -152,6 +157,19 @@ pub struct Player {
     _watch: Vec<Subscription>,
 }
 
+/// "Intro 0:05 to 1:00", for the debug console.
+fn mark_words(m: &Mark) -> String {
+    let name = match m.kind.as_str() {
+        "Intro" => "Intro",
+        "Outro" => "Credits",
+        "Recap" => "Recap (Kinocta does not use it)",
+        "Preview" => "Preview (Kinocta does not use it)",
+        "Commercial" => "Commercial (Kinocta does not use it)",
+        _ => "Unknown part (Kinocta does not use it)",
+    };
+    format!("{name} {} to {}", ui::clock(m.start()), ui::clock(m.end()))
+}
+
 /// Where the video is: under our whole window. It never moves for controls.
 #[derive(Default)]
 struct Stage {
@@ -183,6 +201,8 @@ impl Stage {
 
 impl Drop for Player {
     fn drop(&mut self) {
+        debug::say("Player", "Closed");
+        debug::set_playing(None);
         pane::pointer(true);
     }
 }
@@ -260,7 +280,8 @@ impl Player {
             start,
             state: State::Opening,
             source: String::new(),
-            marks: vec![],
+            marks: Ok(vec![]),
+            in_intro: false,
             position: start,
             length: 0.,
             skipped: false,
@@ -364,7 +385,9 @@ impl Player {
         self.start = start;
         self.position = start;
         self.length = self.item().seconds();
-        self.marks.clear();
+        self.marks = Ok(vec![]);
+        self.in_intro = false;
+        debug::say("Player", format!("Opening {}", self.code()));
         self.tracks.clear();
         self.source.clear();
         self.forget_sheets(cx);
@@ -409,13 +432,9 @@ impl Player {
         cx.notify();
     }
 
-    fn opened(
-        &mut self,
-        p: Result<Playable>,
-        marks: Vec<(bool, f64, f64)>,
-        cx: &mut Context<Self>,
-    ) {
+    fn opened(&mut self, p: Result<Playable>, marks: Result<Vec<Mark>>, cx: &mut Context<Self>) {
         self.marks = marks;
+        let failed = p.as_ref().err().copied();
         match (p, &self.engine) {
             (Ok(p), Some(e)) => {
                 if p.smaller.is_some() && self.want.subtitles.is_none() {
@@ -464,7 +483,100 @@ impl Player {
             }
             _ => {}
         }
+        self.write_down(failed);
         cx.notify();
+    }
+
+    /// "S02E05", or that it is a film. Never the title.
+    fn code(&self) -> String {
+        match self.item().code() {
+            c if c.is_empty() => "a film".into(),
+            c => c,
+        }
+    }
+
+    /// For the debug console: what the server has for this, and what not.
+    fn write_down(&self, failed: Option<Error>) {
+        if !debug::on() {
+            return;
+        }
+        let mut l = vec![];
+        let mut add = |what: &'static str, got: Got, words: String| {
+            let line = format!("{what}: {words}");
+            match got {
+                Got::Bad => debug::trouble("Player", line),
+                _ => debug::say("Player", line),
+            }
+            l.push(Check { what, got, words })
+        };
+        if let Some(e) = failed {
+            add("Video", Got::Bad, debug::why(e));
+            return debug::set_playing(Some((self.code(), l)));
+        }
+        let video = match self.smaller {
+            Some(_) => {
+                let q = QUALITIES.get(self.quality).map_or("", |q| q.name);
+                format!("{q} copy, made by the server")
+            }
+            None => "Original file".into(),
+        };
+        add("Video", Got::Yes, video);
+        let (got, words) = match &self.marks {
+            Ok(m) if m.is_empty() => (
+                Got::No,
+                "None. The server answered, but knows no times for this".into(),
+            ),
+            Ok(m) => {
+                let used = m.iter().any(|m| m.kind == "Intro" || m.kind == "Outro");
+                let words: Vec<_> = m.iter().map(mark_words).collect();
+                (if used { Got::Yes } else { Got::No }, words.join(", "))
+            }
+            Err(Error::Gone) => (
+                Got::No,
+                "None. The server does not know this question, it came with Jellyfin 10.10".into(),
+            ),
+            Err(e) => (Got::Bad, debug::why(*e)),
+        };
+        add("Skip times", got, words);
+        let (got, words) = match self.strip {
+            Some(s) => (
+                Got::Yes,
+                format!("{} pictures, {} wide", s.thumbnail_count, s.width),
+            ),
+            None => (
+                Got::No,
+                "None. The server has not made them for this file".into(),
+            ),
+        };
+        add("Seek pictures", got, words);
+        // How many are inside the file, and how many beside it.
+        let count = |kind: &str| {
+            let all = self.file["MediaStreams"].as_array();
+            let all = all.into_iter().flatten().filter(|s| s["Type"] == kind);
+            let (beside, inside): (Vec<_>, Vec<_>) = all.partition(|s| s["IsExternal"] == true);
+            (inside.len(), beside.len())
+        };
+        let got = |(a, b)| if a + b > 0 { Got::Yes } else { Got::No };
+        for (what, n) in [("Sound", count("Audio")), ("Subtitles", count("Subtitle"))] {
+            let words = match n {
+                (0, 0) => "None".into(),
+                (a, 0) => format!("{a} in the file"),
+                (a, b) => format!("{a} in the file, {b} beside it"),
+            };
+            add(what, got(n), words);
+        }
+        if self.item().kind == Kind::Episode {
+            match self.next() {
+                Some(n) => add("Next episode", Got::Yes, n.code()),
+                None => add("Next episode", Got::No, "None after this".into()),
+            }
+        }
+        let start = match self.start > 0. {
+            true => format!("From {}", ui::clock(self.start)),
+            false => "From the beginning".into(),
+        };
+        add("Start", Got::Yes, start);
+        debug::set_playing(Some((self.code(), l)));
     }
 
     /// What a choice of sound and subtitles is for: the show, or the film.
@@ -580,6 +692,7 @@ impl Player {
             match e {
                 Event::Loaded => {
                     self.state = State::Playing;
+                    debug::say("Player", "The video is open");
                     self.report("");
                     let size = self.subtitle_size as f32 / 100.;
                     self.set("sub-scale", &format!("{size:.2}"));
@@ -596,12 +709,19 @@ impl Player {
                     let key = self.subtitles.get(n).map(|s| s.key.clone());
                     // Somebody may have chosen others meanwhile.
                     if key.is_some() && key == self.fetching {
+                        debug::trouble("Player", "The subtitles did not come");
                         self.lost = self.fetching.take();
                         self.want.subtitles = Some("no".into());
                         self.tracks = self.read_tracks();
                     }
                 }
-                Event::Shown => self.curtain.go(0., CURTAIN),
+                Event::Shown => {
+                    // It comes again after every jump.
+                    if self.curtain.to() > 0. {
+                        debug::say("Player", "The first picture is on screen");
+                    }
+                    self.curtain.go(0., CURTAIN)
+                }
                 Event::Ended => {
                     self.leave(true);
                     if settings.play_next && self.next().is_some() {
@@ -612,6 +732,7 @@ impl Player {
                     }
                 }
                 Event::Failed(why) => {
+                    debug::trouble("Player", format!("The file does not play: {why}"));
                     self.source.clear();
                     self.state = State::Failed(
                         "This file does not play".into(),
@@ -630,7 +751,12 @@ impl Player {
                         self.report("/Progress");
                     }
                     "mute" => self.muted = n != 0.,
-                    "paused-for-cache" => self.waiting = n != 0.,
+                    "paused-for-cache" => {
+                        if n != 0. && !self.waiting {
+                            debug::trouble("Player", "Waiting for more of the video");
+                        }
+                        self.waiting = n != 0.
+                    }
                     "track-list/count" => {
                         self.tracks = self.read_tracks();
                         self.choose_again();
@@ -649,7 +775,20 @@ impl Player {
         let playing = self.state == State::Playing && self.dragged.is_none();
         if settings.skip_intros && playing && !self.skipped && self.intro_end().is_some() {
             self.skipped = true;
+            debug::say("Player", "Skipping the intro, as chosen in Settings");
             self.skip_intro();
+        }
+        // The button comes and goes with the time alone, also when the
+        // controls are away and nothing else is drawn again.
+        let in_intro = self.state == State::Playing && self.intro_end().is_some();
+        if in_intro != self.in_intro {
+            self.in_intro = in_intro;
+            changed = true;
+            let words = match in_intro {
+                true => "The intro begins: the skip button is shown",
+                false => "The intro is over",
+            };
+            debug::say("Player", words);
         }
         if self.state == State::Playing && self.reported.elapsed() > REPORT {
             self.report("/Progress");
@@ -1013,11 +1152,15 @@ impl Player {
         cx.notify();
     }
 
+    fn marks_of(&self, kind: &'static str) -> impl Iterator<Item = &Mark> {
+        let all = self.marks.as_deref().unwrap_or(&[]);
+        all.iter().filter(move |m| m.kind == kind)
+    }
+
     fn intro_end(&self) -> Option<f64> {
-        self.marks
-            .iter()
-            .find(|m| !m.0 && (m.1..m.2 - 1.).contains(&self.position))
-            .map(|m| m.2)
+        self.marks_of("Intro")
+            .find(|m| (m.start()..m.end() - 1.).contains(&self.position))
+            .map(Mark::end)
     }
 
     fn skip_intro(&mut self) {
@@ -1030,7 +1173,7 @@ impl Player {
         if self.state != State::Playing || self.length < 120. || self.keep_credits {
             return false;
         }
-        let credits = self.marks.iter().find(|m| m.0).map(|m| m.1);
+        let credits = self.marks_of("Outro").next().map(Mark::start);
         self.position >= credits.unwrap_or(self.length - NEARLY)
     }
 

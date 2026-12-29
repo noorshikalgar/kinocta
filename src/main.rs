@@ -5,6 +5,8 @@
 mod api;
 mod browse;
 mod connect;
+mod console;
+mod debug;
 mod details;
 mod discover;
 #[cfg(any(test, debug_assertions))]
@@ -58,6 +60,10 @@ fn main() {
     #[cfg(debug_assertions)]
     if std::env::args().any(|a| a == "--session") {
         return measure::session();
+    }
+    #[cfg(debug_assertions)]
+    if std::env::args().any(|a| a == "--marks") {
+        return measure::marks();
     }
     #[cfg(debug_assertions)]
     if std::env::args().any(|a| a == "--smaller") {

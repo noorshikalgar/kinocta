@@ -8,6 +8,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use ureq::ResponseExt;
 
+use crate::debug;
+
 const PUBLIC_INFO: &str = "/System/Info/Public";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,11 +147,13 @@ impl Client {
     }
 
     pub fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
-        let r = agent()
-            .get(format!("{}{path}", self.url))
-            .header("Authorization", self.authorization())
-            .call();
-        read(r)
+        debug::watched("GET", path, || {
+            let r = agent()
+                .get(format!("{}{path}", self.url))
+                .header("Authorization", self.authorization())
+                .call();
+            read(r)
+        })
     }
 
     #[cfg(debug_assertions)]
@@ -182,33 +186,39 @@ impl Client {
 
     /// Tells the server something. Its answer does not matter.
     pub fn tell(&self, path: &str, body: serde_json::Value) -> Result<()> {
-        self.post(path, body).map(|_| ()).map_err(why)
+        debug::watched("POST", path, || {
+            self.post(path, body).map(|_| ()).map_err(why)
+        })
     }
 
     pub fn ask<T: DeserializeOwned>(&self, path: &str, body: serde_json::Value) -> Result<T> {
-        read(self.post(path, body))
+        debug::watched("POST", path, || read(self.post(path, body)))
     }
 
     pub fn take_back(&self, path: &str) -> Result<()> {
-        agent()
-            .delete(format!("{}{path}", self.url))
-            .header("Authorization", self.authorization())
-            .call()
-            .map(|_| ())
-            .map_err(why)
+        debug::watched("DELETE", path, || {
+            agent()
+                .delete(format!("{}{path}", self.url))
+                .header("Authorization", self.authorization())
+                .call()
+                .map(|_| ())
+                .map_err(why)
+        })
     }
 
     pub fn bytes(&self, path: &str) -> Result<Vec<u8>> {
-        agent()
-            .get(format!("{}{path}", self.url))
-            .header("Authorization", self.authorization())
-            .call()
-            .map_err(why)?
-            .body_mut()
-            .with_config()
-            .limit(30 << 20)
-            .read_to_vec()
-            .map_err(why)
+        debug::watched("GET", path, || {
+            agent()
+                .get(format!("{}{path}", self.url))
+                .header("Authorization", self.authorization())
+                .call()
+                .map_err(why)?
+                .body_mut()
+                .with_config()
+                .limit(30 << 20)
+                .read_to_vec()
+                .map_err(why)
+        })
     }
 
     pub fn quick_connect_enabled(&self) -> Result<bool> {
@@ -216,7 +226,7 @@ impl Client {
     }
 
     pub fn quick_connect_start(&self) -> Result<QuickConnect> {
-        read(self.post("/QuickConnect/Initiate", serde_json::json!({})))
+        self.ask("/QuickConnect/Initiate", serde_json::json!({}))
     }
 
     /// Has somebody typed the code yet? `Gone` when it ran out (10 minutes).
@@ -228,14 +238,14 @@ impl Client {
     /// Trades an approved code for a token.
     pub fn quick_connect_finish(&self, secret: &str) -> Result<(String, User)> {
         let body = serde_json::json!({ "Secret": secret });
-        read::<SignIn>(self.post("/Users/AuthenticateWithQuickConnect", body))
+        self.ask::<SignIn>("/Users/AuthenticateWithQuickConnect", body)
             .map(|s| (s.access_token, s.user))
     }
 
     /// Name and password. The password is sent once and kept nowhere.
     pub fn sign_in(&self, name: &str, password: &str) -> Result<(String, User)> {
         let body = serde_json::json!({ "Username": name, "Pw": password });
-        read::<SignIn>(self.post("/Users/AuthenticateByName", body))
+        self.ask::<SignIn>("/Users/AuthenticateByName", body)
             .map(|s| (s.access_token, s.user))
     }
 

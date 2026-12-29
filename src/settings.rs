@@ -16,6 +16,8 @@ pub struct Settings {
     pub play_next: bool,
     pub skip_intros: bool,
     pub check_updates: bool,
+    /// The debug console can be opened.
+    pub console: bool,
 }
 
 impl Default for Settings {
@@ -26,6 +28,7 @@ impl Default for Settings {
             play_next: true,
             skip_intros: false,
             check_updates: false,
+            console: false,
         }
     }
 }
@@ -49,8 +52,12 @@ struct Kept {
 impl Global for Kept {}
 
 pub fn load(store: &Store, cx: &mut App) {
+    let now = store.settings().sound();
+    if now.console {
+        crate::debug::switch(true);
+    }
     cx.set_global(Kept {
-        now: store.settings().sound(),
+        now,
         store: store.clone(),
     });
 }
@@ -66,6 +73,7 @@ pub fn change(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     let before = kept.now.clone();
     f(&mut kept.now);
     if kept.now != before {
+        crate::debug::switch(kept.now.console);
         let _ = kept.store.keep_settings(&kept.now);
     }
 }

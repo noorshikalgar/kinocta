@@ -191,8 +191,9 @@ class Handler(BaseHTTPRequestHandler):
         if m := re.match(r"/Items/([^/]+)$", p): return self.send(full(by_id(m[1])))
         if p.startswith("/Sessions/Playing"): print(p, body.decode(), flush=True)
         if p.startswith("/MediaSegments/"):
-            # INTRO=yes: every episode has one, from second 5 to second 60.
-            return items([{"Type": "Intro", "StartTicks": 50_000_000, "EndTicks": 600_000_000}] if os.environ.get("INTRO") and "/e-" in p else [])
+            # INTRO=9: every episode has one, from second 9 to second 60. INTRO=fail: the answer is an error.
+            if os.environ.get("INTRO") == "fail": return self.send_error(500)
+            return items([{"Type": "Intro", "StartTicks": int(os.environ["INTRO"]) * 10_000_000, "EndTicks": 600_000_000}] if os.environ.get("INTRO") and "/e-" in p else [])
         if p == "/releases/latest": return self.send({"tag_name": os.environ.get("RELEASE", "v0.1.0")})
         self.send({})
 

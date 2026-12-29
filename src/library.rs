@@ -67,6 +67,28 @@ pub struct Item {
     trickplay: HashMap<String, HashMap<String, Strip>>,
 }
 
+/// A part of a film with a name.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Mark {
+    /// "Intro", "Outro" (the credits), "Recap", "Preview" or "Commercial".
+    #[serde(rename = "Type")]
+    pub kind: String,
+    start_ticks: i64,
+    end_ticks: i64,
+}
+
+impl Mark {
+    /// In seconds.
+    pub fn start(&self) -> f64 {
+        self.start_ticks as f64 / TICKS
+    }
+
+    pub fn end(&self) -> f64 {
+        self.end_ticks as f64 / TICKS
+    }
+}
+
 /// Small pictures of a film at even steps, many together on each sheet.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
@@ -75,7 +97,7 @@ pub struct Strip {
     pub height: u32,
     tile_width: u32,
     tile_height: u32,
-    thumbnail_count: u32,
+    pub thumbnail_count: u32,
     /// In milliseconds.
     interval: u32,
 }
@@ -752,31 +774,16 @@ impl Library {
         )
     }
 
-    /// Opening and credits, as (is it the credits, start, end). Servers
-    /// before 10.10, or without the marks, have none.
-    pub fn marks(&self, id: &str) -> Vec<(bool, f64, f64)> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "PascalCase")]
-        struct Mark {
-            #[serde(rename = "Type")]
-            kind: String,
-            start_ticks: i64,
-            end_ticks: i64,
-        }
+    /// Opening, credits and whatever else the server knows the times of.
+    /// Servers before 10.10 do not have the question: `Gone`.
+    pub fn marks(&self, id: &str) -> Result<Vec<Mark>> {
         #[derive(Deserialize)]
         #[serde(rename_all = "PascalCase")]
         struct Marks {
             items: Vec<Mark>,
         }
         let path = format!("/MediaSegments/{}", escape(id));
-        let l = self.client.get::<Marks>(&path).map_or(vec![], |m| m.items);
-        l.iter()
-            .filter(|m| m.kind == "Intro" || m.kind == "Outro")
-            .map(|m| {
-                let s = |t: i64| t as f64 / TICKS;
-                (m.kind == "Outro", s(m.start_ticks), s(m.end_ticks))
-            })
-            .collect()
+        self.client.get::<Marks>(&path).map(|m| m.items)
     }
 
     /// One sheet of small pictures.

@@ -2439,6 +2439,15 @@ impl Browse {
                 now.check_updates,
                 |s, on| s.check_updates = on,
                 cx,
+            ))
+            .child(part("Help with problems"))
+            .child(switch(
+                "console",
+                "Debug console",
+                "Press F12 on any page to open or close it. It shows what your server gives and what goes wrong. Nothing is saved or sent.",
+                now.console,
+                |s, on| s.console = on,
+                cx,
             ));
         div()
             .size_full()

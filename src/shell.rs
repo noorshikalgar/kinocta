@@ -9,6 +9,7 @@ use gpui_kit::*;
 use crate::api::{Client, Error};
 use crate::browse::{Account, Browse};
 use crate::connect::{Connect, Pick, SignedIn};
+use crate::console::{self, Console};
 use crate::session::{Session, Store};
 use crate::settings;
 use crate::theme::{self, size as ts};
@@ -43,6 +44,8 @@ pub struct Shell {
     ask: Option<SocketAddr>,
     screen: Screen,
     work: Task<()>,
+    console: Entity<Console>,
+    _keys: Subscription,
 }
 
 impl Shell {
@@ -59,6 +62,17 @@ impl Shell {
             store,
             ask,
             work: Task::ready(()),
+            console: cx.new(|_| Console::new()),
+            _keys: cx.observe_keystrokes(|this, e, _, cx| {
+                let k = &e.keystroke;
+                if k.key == console::KEY && !k.modifiers.modified() {
+                    let server = match &this.screen {
+                        Screen::Home(h) => Some(h.session.server.version.clone()),
+                        _ => None,
+                    };
+                    this.console.update(cx, |c, cx| c.toggle(server, cx));
+                }
+            }),
         };
         if let Some((session, client)) = this.store.load() {
             this.enter(session, client, window, cx);
@@ -180,6 +194,11 @@ impl Shell {
             Screen::Home(h) => h.view.clone(),
             _ => panic!("not signed in"),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn console(&self, cx: &App) -> String {
+        self.console.read(cx).describe()
     }
 
     #[cfg(test)]
@@ -305,6 +324,7 @@ impl Render for Shell {
         };
         v_flex()
             .size_full()
+            .relative()
             // The player leaves the window open for the video under it.
             .when(!bare, |d| {
                 d.bg(linear_gradient(
@@ -319,5 +339,6 @@ impl Render for Shell {
             .when(!bare, |d| d.child(TitleBar::new().child(crate::APP_NAME)))
             .children(strip.filter(|_| !bare))
             .child(div().flex_1().min_h_0().w_full().child(screen))
+            .child(self.console.clone())
     }
 }

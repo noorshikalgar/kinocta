@@ -293,6 +293,64 @@ pub fn session() {
     }
 }
 
+/// Which episodes and films have marks for the opening and the credits, among
+/// those somebody is likely to watch next. Only reads.
+pub fn marks() {
+    use crate::library::Kind;
+    let Some(l) = library() else { return };
+    let mut all = l.resume().unwrap_or_default();
+    all.extend(l.next_up().unwrap_or_default());
+    all.extend(l.newest(Kind::Episode).unwrap_or_default());
+    let any = format!(
+        "/Items?userId={}&includeItemTypes=Episode&recursive=true&sortBy=Random&limit=60",
+        l.user
+    );
+    all.extend(
+        l.client
+            .get::<Value>(&any)
+            .ok()
+            .and_then(|v| serde_json::from_value::<Vec<_>>(v["Items"].clone()).ok())
+            .unwrap_or_default(),
+    );
+    all.retain(|i: &crate::library::Item| matches!(i.kind, Kind::Movie | Kind::Episode));
+    println!("server {:?}, asking for {}", l.server_version(), all.len());
+    // The first answer as it came, in case its shape changed.
+    if let Some(i) = all.first() {
+        let raw = l.client.raw(&format!("/MediaSegments/{}", i.id));
+        println!(
+            "{:?}",
+            raw.map(|b| String::from_utf8_lossy(&b).into_owned())
+        );
+    }
+    let (mut with, mut failed) = (0, 0);
+    for i in &all {
+        match l.client.get::<Value>(&format!("/MediaSegments/{}", i.id)) {
+            Ok(v) => {
+                let list = v["Items"].as_array().cloned().unwrap_or_default();
+                with += usize::from(!list.is_empty());
+                let kinds: Vec<_> = list
+                    .iter()
+                    .map(|m| {
+                        let s = |k: &str| m[k].as_i64().unwrap_or(-1) / 10_000_000;
+                        format!("{} {}-{}", m["Type"], s("StartTicks"), s("EndTicks"))
+                    })
+                    .collect();
+                if !kinds.is_empty() {
+                    println!("{} {}: {}", i.title(), i.code(), kinds.join(", "));
+                }
+            }
+            Err(e) => {
+                failed += 1;
+                println!("{} {}: {e:?}", i.title(), i.code());
+            }
+        }
+    }
+    println!(
+        "with marks {with}, failed {failed}, without {}",
+        all.len() - with - failed
+    );
+}
+
 /// Does the server make smaller copies, and has it seek pictures? Asks for the
 /// start of one film and stops the copy again. Reports no place in it.
 pub fn smaller() {

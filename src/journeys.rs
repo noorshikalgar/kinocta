@@ -441,3 +441,45 @@ fn a_refresh_says_when_it_did_not_work(cx: &mut TestAppContext) {
     assert_eq!(app.go("refresh"), "found 1");
     assert!(!fresh(&app).0);
 }
+
+#[gpui::test]
+fn the_debug_console_opens_with_its_key_and_tells_no_secrets(cx: &mut TestAppContext) {
+    let (fake, _dir, mut app) = signed_in(cx);
+    let console = |app: &mut App| {
+        app.cx.simulate_keystrokes("f12");
+        app.settle();
+        app.shell.read_with(&app.cx, |s, cx| s.console(cx))
+    };
+    let switch = |app: &mut App, on: bool| {
+        app.cx
+            .update(|_, cx| crate::settings::change(cx, |s| s.console = on))
+    };
+    assert_eq!(console(&mut app), "closed", "switched off in Settings");
+
+    switch(&mut app, true);
+    app.go("films");
+    fake.set(|s| s.broken = true);
+    app.go("refresh");
+    let all = console(&mut app);
+    assert!(all.contains("Jellyfin 12.4.0"), "{all}");
+    assert!(
+        all.contains("PROBLEM GET /Items  server error (503)"),
+        "{all}"
+    );
+    for secret in ["127.0.0.1", "attic", "token", "u1", "Film", "userId"] {
+        assert!(!all.contains(secret), "{secret} is in: {all}");
+    }
+    assert_eq!(console(&mut app), "closed");
+
+    // It works while somebody types, and off means off.
+    app.cx.simulate_keystrokes("ctrl-k");
+    assert_ne!(console(&mut app), "closed");
+    switch(&mut app, false);
+    app.cx
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    app.settle();
+    let now = app.shell.read_with(&app.cx, |s, cx| s.console(cx));
+    assert_eq!(now, "closed");
+    assert!(crate::debug::lines().is_empty());
+}
