@@ -514,7 +514,7 @@ impl Library {
         self.list("/Items?filters=Likes&recursive=true&includeItemTypes=Movie,Series,Season,Episode&sortBy=SortName&limit=500&fields=Overview")
     }
 
-    /// Good things this person has not finished, for a short watchlist.
+    /// Good things this person has not finished, for an empty watchlist.
     pub fn suggestions(&self) -> Result<Vec<Item>> {
         let mut l = self.list("/Items?includeItemTypes=Movie,Series&recursive=true&filters=IsUnplayed&sortBy=CommunityRating,SortName&sortOrder=Descending&limit=60")?;
         l.retain(|i| !i.liked() && !i.user_data.played && i.position() == 0.);

@@ -113,8 +113,6 @@ enum Row {
 
 /// Its place in `ROWS`.
 const WATCHLIST: usize = 2;
-/// A list shorter than this gets suggestions below it.
-const SHORT: usize = 12;
 
 const ROWS: [(Row, &str, &str); 5] = [
     (Row::Resume, "Continue", "resume"),
@@ -212,7 +210,8 @@ pub struct Browse {
     /// How far Home, the search, the text of an item, the settings and the
     /// watchlist are scrolled.
     scrolls: [ScrollHandle; 5],
-    /// For a short watchlist. They stay the same while the page is open.
+    /// For an empty watchlist. After the first pick they stay until the page is
+    /// left: somebody may want more than one.
     suggestions: List,
     films: List,
     shows: List,
@@ -442,8 +441,7 @@ impl Browse {
     }
 
     fn suggest(&mut self, cx: &mut Context<Self>) {
-        let short = |l: &Arc<Vec<Item>>| l.len() < SHORT;
-        if !self.rows[WATCHLIST].ready().is_some_and(short) {
+        if !self.rows[WATCHLIST].ready().is_some_and(|l| l.is_empty()) {
             self.suggestions = Load::Ready(Arc::default());
             return;
         }
@@ -677,7 +675,13 @@ impl Browse {
             Page::Collections => self.load_collections(cx),
             Page::Shelf(id) => self.load_shelf(&id, cx),
             Page::Shows => self.load_all(Kind::Series, cx),
-            Page::Watchlist => self.load_row(WATCHLIST, cx),
+            Page::Watchlist => {
+                // Those of an earlier visit would flash by.
+                if self.rows[WATCHLIST].ready().is_some_and(|l| !l.is_empty()) {
+                    self.suggestions = Load::Ready(Arc::default());
+                }
+                self.load_row(WATCHLIST, cx)
+            }
             Page::Item(id) => self.load_item(&id, cx),
             Page::Search | Page::Settings => {}
         }
@@ -1923,7 +1927,7 @@ impl Browse {
             .into_any_element()
     }
 
-    /// What somebody wants to watch, and ideas while that is little.
+    /// What somebody wants to watch, or ideas for a first list.
     fn watchlist(&self, cx: &mut Context<Self>) -> AnyElement {
         let list = match &self.rows[WATCHLIST] {
             Load::Bad(e) => return self.trouble(*e, cx).into_any_element(),

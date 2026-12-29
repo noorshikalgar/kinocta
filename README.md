@@ -43,7 +43,7 @@ Kinocta plays films and shows from your own [Jellyfin](https://jellyfin.org) ser
 - **Home.** What you are watching, the next episodes and what is new.
 - **Library.** Search, sorting, genres, and a button that hides what you have watched.
 - **Shows.** Each show opens at your next episode. Jump to any episode by number.
-- **Watchlist.** Its own page, for films, shows, one season or a single episode. A short list gets suggestions.
+- **Watchlist.** Its own page, for films, shows, one season or a single episode. An empty one gets suggestions.
 - **Sign in** with Quick Connect or a password. Servers on your network are found for you.
 
 | | |

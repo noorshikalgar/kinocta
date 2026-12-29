@@ -290,9 +290,18 @@ fn makes_a_first_watchlist_and_undoes_a_slip(cx: &mut TestAppContext) {
     assert_eq!(app.go("first of watchlist"), off);
     assert_eq!(app.go("first of watchlist"), one);
 
-    // The server remembers, and what is on the list is no suggestion.
+    // The server remembers. With a list of your own there are no suggestions.
     app.go("films");
     let later = "watchlist 1, 1 still on it, suggestions 0";
+    assert_eq!(app.go("watchlist"), later);
+    app.go("first of watchlist");
+    app.go("films");
+    assert_eq!(app.go("watchlist"), empty);
+
+    // The show is listed, film 2 is not: still no suggestions.
+    app.go("shows");
+    app.go("first show");
+    app.go("like");
     assert_eq!(app.go("watchlist"), later);
     app.go("first of watchlist");
     app.go("films");
