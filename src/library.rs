@@ -64,6 +64,8 @@ pub struct Item {
     media_sources: Vec<Source>,
     #[serde(deserialize_with = "or_default")]
     pub people: Vec<Person>,
+    #[serde(deserialize_with = "or_default")]
+    chapters: Vec<Chapter>,
     /// Small pictures of the film: file id, then their width.
     #[serde(deserialize_with = "or_default")]
     trickplay: HashMap<String, HashMap<String, Strip>>,
@@ -88,6 +90,22 @@ impl Mark {
 
     pub fn end(&self) -> f64 {
         self.end_ticks as f64 / TICKS
+    }
+}
+
+/// Where a chapter begins.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Chapter {
+    start_position_ticks: i64,
+    #[serde(deserialize_with = "or_default")]
+    pub name: String,
+}
+
+impl Chapter {
+    /// In seconds.
+    pub fn start(&self) -> f64 {
+        self.start_position_ticks as f64 / TICKS
     }
 }
 
@@ -400,6 +418,8 @@ pub struct Playable {
     pub subtitles: Vec<Beside>,
     /// Pictures for the seek bar, if the server has made them.
     pub strip: Option<Strip>,
+    /// In order. Empty when there is only one.
+    pub chapters: Vec<Chapter>,
     /// Set when the server makes a smaller copy while we watch.
     pub smaller: Option<Smaller>,
     /// All the server says about the file, for the details.
@@ -619,6 +639,11 @@ impl Library {
         let source = item.media_sources.first().cloned().unwrap_or_default();
         let sid = source.id.clone().unwrap_or_else(|| id.to_owned());
         let strip = item.strip(&sid);
+        let mut chapters = item.chapters.clone();
+        chapters.sort_by_key(|c| c.start_position_ticks);
+        if chapters.len() < 2 {
+            chapters.clear();
+        }
         let base = &self.client.url;
         let quality = QUALITIES.get(quality).filter(|q| q.rate > 0);
         let smaller = match quality {
@@ -664,6 +689,7 @@ impl Library {
             source: sid,
             subtitles,
             strip,
+            chapters,
             file,
             smaller: smaller.map(|s| s.1),
         })

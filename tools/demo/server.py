@@ -86,6 +86,7 @@ def full(i):
     i = dict(i)
     if i["Type"] in ("Movie", "Episode"): i["Trickplay"] = {i["Id"]: {"320": {"Width": 320, "Height": 180, "TileWidth": 10, "TileHeight": 10, "ThumbnailCount": i["RunTimeTicks"] // (10 * 10_000_000), "Interval": 10000}}}
     lang = lambda k, n, l, t, c: {"Type": k, "Index": n, "Language": l, "DisplayTitle": t, "Codec": c, "IsTextSubtitleStream": k == "Subtitle", "IsDefault": n in (1, 4), **({"Channels": 6 if n == 1 else 2, "SampleRate": 48000, "BitRate": 640_000 if n == 1 else 192_000} if k == "Audio" else {})}
+    i["Chapters"] = [{"StartPositionTicks": n * MIN, "Name": w} for n, w in [(0, "The Lamp"), (14, "Ten Past Two"), (33, "The Passenger"), (58, "Low Water"), (81, "A Light Goes Out"), (101, "Morning")]]
     i["People"] = [{"Id": f"p{n}", "Name": a, "Role": r, "Type": "Actor", "PrimaryImageTag": "1"} for n, (a, r) in enumerate(CAST)]
     i["MediaSources"] = [{"Id": i["Id"], "Name": i["Name"].replace(" ", ".") + ".1080p", "Container": "mkv", "Size": 6_400_000_000, "Bitrate": 8_300_000, "MediaStreams": [{"Type": "Video", "Index": 0, "Codec": "hevc", "Profile": "Main 10", "BitDepth": 10, "Width": 1920, "Height": 1080, "VideoRange": "SDR", "RealFrameRate": 24.0, "BitRate": 7_600_000}, lang("Audio", 1, "eng", "English", "eac3"), lang("Audio", 2, "deu", "German", "aac"), lang("Audio", 3, "jpn", "Japanese", "aac"),
                           lang("Subtitle", 4, "eng", "English", "subrip"), lang("Subtitle", 5, "deu", "German", "subrip"), lang("Subtitle", 6, "spa", "Spanish", "subrip")]}]

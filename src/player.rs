@@ -16,7 +16,7 @@ use crate::console;
 use crate::debug::{self, Check, Got};
 use crate::details::{self, Facts};
 use crate::library::{
-    Beside, Choice, Item, Kind, Library, Mark, Playable, Shape, Smaller, Strip, QUALITIES,
+    Beside, Chapter, Choice, Item, Kind, Library, Mark, Playable, Shape, Smaller, Strip, QUALITIES,
 };
 use crate::media;
 use crate::motion::{Motion, QUICK};
@@ -96,6 +96,21 @@ fn part_at(marks: &[Mark], second: f64) -> Option<(Skip, f64)> {
     let here = |m: &&Mark| (m.start()..m.end() - 1.).contains(&second);
     let l = marks.iter().filter(here);
     l.filter_map(|m| Some((Skip::of(m)?, m.end()))).next()
+}
+
+/// The chapter this second is in.
+fn chapter_at(l: &[Chapter], second: f64) -> Option<&Chapter> {
+    l.iter().rev().find(|c| c.start() <= second)
+}
+
+/// Where the next chapter begins, or this one, or the one before when this one
+/// has only just begun.
+fn chapter_jump(l: &[Chapter], second: f64, on: bool) -> Option<f64> {
+    let mut starts = l.iter().map(Chapter::start);
+    match on {
+        true => starts.find(|s| *s > second + 0.5),
+        false => starts.rfind(|s| *s < second - 3.),
+    }
 }
 
 /// When to stop for somebody who falls asleep.
@@ -210,6 +225,7 @@ pub struct Player {
     on_seek: bool,
     seek_place: Rc<Cell<Bounds<Pixels>>>,
     strip: Option<Strip>,
+    chapters: Vec<Chapter>,
     /// Sheets of small pictures, the oldest first. `None` did not come.
     sheets: Vec<(u32, Option<image::RgbaImage>)>,
     /// The one small picture on screen, cut out of its sheet. Whole sheets
@@ -407,6 +423,7 @@ impl Player {
             on_seek: false,
             seek_place: Rc::default(),
             strip: None,
+            chapters: vec![],
             sheets: vec![],
             frame: None,
             asked: None,
@@ -466,6 +483,7 @@ impl Player {
         self.position = start;
         self.length = self.item().seconds();
         self.marks = Ok(vec![]);
+        self.chapters.clear();
         self.skippable = None;
         debug::say("Player", format!("Opening {}", self.code()));
         self.tracks.clear();
@@ -544,6 +562,7 @@ impl Player {
                 e.open(&p.url, &self.library.client.authorization(), self.start);
                 self.source = p.source;
                 self.strip = p.strip;
+                self.chapters = p.chapters;
                 self.smaller = p.smaller;
                 self.file = p.file;
                 self.subtitles = p.subtitles;
@@ -1220,7 +1239,44 @@ impl Player {
             Sleep::Episode => l.push("Stops after this episode".into()),
             Sleep::At(..) => l.extend(self.minutes.map(|m| format!("Stops in {m} min"))),
         }
+        let chapter = chapter_at(&self.chapters, self.position);
+        l.extend(chapter.map(|c| c.name.clone()).filter(|n| !n.is_empty()));
         l.join("  ·  ")
+    }
+
+    fn jump(&mut self, on: bool) {
+        if self.state != State::Playing {
+            return;
+        }
+        let to = chapter_jump(&self.chapters, self.position, on);
+        if let Some(to) = to.or((!on && !self.chapters.is_empty()).then_some(0.)) {
+            self.run(&["seek", &format!("{to:.3}"), "absolute+exact"]);
+        }
+    }
+
+    /// Small gaps in the seek bar where chapters begin.
+    fn chapter_marks(&self) -> Vec<Div> {
+        let wide = f32::from(self.seek_place.get().size.width);
+        if self.length <= 0. || wide <= 0. {
+            return vec![];
+        }
+        let x = |s: f64| (s / self.length) as f32 * wide;
+        let knob = x(self.position);
+        self.chapters
+            .iter()
+            .map(|c| x(c.start()))
+            // None at the ends, and none across the knob.
+            .filter(|at| *at > 4. && *at < wide - 4. && (at - knob).abs() > 11.)
+            .map(|at| {
+                div()
+                    .absolute()
+                    .left(px(at - 1.))
+                    .top(px(8.))
+                    .w(px(3.))
+                    .h(px(8.))
+                    .bg(rgb(0x0b0c0e))
+            })
+            .collect()
     }
 
     fn toggle_pause(&mut self) {
@@ -1282,6 +1338,8 @@ impl Player {
             "i" => self.show(Panel::Info, cx),
             "q" => self.show(Panel::Quality, cx),
             "t" => self.show(Panel::Pace, cx),
+            "pageup" => self.jump(false),
+            "pagedown" => self.jump(true),
             "[" => self.set_speed(self.speed.saturating_sub(1), cx),
             "]" => self.set_speed(self.speed + 1, cx),
             "s" => self.skip_part(),
@@ -1752,7 +1810,8 @@ impl Player {
                                         Slider::new(&self.seek)
                                             .disabled(!playing)
                                             .accessibility_label("Place in the film"),
-                                    ),
+                                    )
+                                    .children(self.chapter_marks()),
                             )
                             .child(time(format!("-{}", ui::clock(self.length - self.position)))),
                     )
@@ -1782,7 +1841,12 @@ impl Player {
                     d.child(img(p).size_full().object_fit(ObjectFit::Cover))
                 })
         });
-        let wide = if picture.is_some() { PEEK } else { 72. };
+        let chapter = chapter_at(&self.chapters, at).map(|c| c.name.clone());
+        let chapter = chapter.filter(|n| !n.is_empty());
+        let wide = match picture.is_some() || chapter.is_some() {
+            true => PEEK,
+            false => 72.,
+        };
         let place = self.seek_place.get();
         let room = f32::from(window.viewport_size().width);
         let middle = f32::from(place.left()) + f32::from(place.size.width) * part;
@@ -1798,13 +1862,16 @@ impl Player {
                 .opacity(self.bars.now())
                 .children(picture)
                 .child(
-                    div()
+                    h_flex()
+                        .max_w_full()
+                        .gap_2()
                         .px_2()
                         .py_1()
                         .rounded(px(6.))
                         .bg(rgba(0x000000cc))
                         .text_size(px(ts::SMALL))
                         .font_weight(FontWeight::SEMIBOLD)
+                        .when_some(chapter, |d, n| d.child(div().min_w_0().truncate().child(n)))
                         .child(ui::clock(at)),
                 ),
         )
@@ -2489,7 +2556,7 @@ impl Render for Player {
 
 #[cfg(test)]
 mod tests {
-    use super::{part_at, same_track, Mark, Skip, Sleep, Track};
+    use super::{chapter_at, chapter_jump, part_at, same_track, Chapter, Mark, Skip, Sleep, Track};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -2509,6 +2576,22 @@ mod tests {
         assert_eq!(part_at(&l, 39.5), None, "nothing left to skip");
         assert_eq!(part_at(&l, 40.), Some((Skip::Intro, 100.)));
         assert_eq!(part_at(&l, 120.), None);
+    }
+
+    #[test]
+    fn jumps_between_chapters() {
+        let l = [0, 60, 300].map(|s: i64| -> Chapter {
+            serde_json::from_value(serde_json::json!({
+                "StartPositionTicks": s * 10_000_000, "Name": s.to_string()
+            }))
+            .unwrap()
+        });
+        assert_eq!(chapter_at(&l, 299.).unwrap().name, "60");
+        assert_eq!(chapter_jump(&l, 60., true), Some(300.));
+        assert_eq!(chapter_jump(&l, 301., true), None, "the last one");
+        assert_eq!(chapter_jump(&l, 100., false), Some(60.), "its own start");
+        assert_eq!(chapter_jump(&l, 61., false), Some(0.), "just begun");
+        assert_eq!(chapter_jump(&l, 1., false), None);
     }
 
     #[test]
