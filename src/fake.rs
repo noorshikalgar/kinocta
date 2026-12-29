@@ -256,6 +256,13 @@ impl State {
                     })
                     .collect(),
             ),
+            "/Items" if query.contains("personIds=p1") => match query.contains("Types=Episode") {
+                true => list(vec![episode(7)]),
+                false => list(vec![film(2)]),
+            },
+            "/Items/p1" | "/Items/c1" => (200, json!({"Id": &path[7..], "Overview": "Known."}).to_string()),
+            "/Items" if query.contains("Types=BoxSet") => list(vec![json!({"Id": "c1", "Name": "The films", "Type": "BoxSet"})]),
+            "/Items" if query.contains("parentId=c1") => list(vec![film(1), film(2)]),
             "/Items" if query.contains("searchTerm") => list(vec![film(2)]),
             "/Items" if query.contains("Types=Movie") => list(vec![film(1), film(2)]),
             "/Items" => list(vec![show]),
@@ -280,6 +287,7 @@ impl State {
             "/Items/f1" => (200, film(1).to_string()),
             "/Items/f2" => {
                 let mut f = film(2);
+                f["People"] = json!([{"Id": "p1", "Name": "Ann Actor", "Role": "Bo", "Type": "Actor"}]);
                 let sound = |n: i64, l: &str| json!({"Type": "Audio", "Index": n, "Language": l, "DisplayTitle": l, "IsDefault": n == 1});
                 f["MediaSources"] = json!([{"Id": "f2", "MediaStreams": [sound(1, "eng"), sound(2, "jpn"),
                     {"Type": "Subtitle", "Index": 3, "Codec": "subrip", "IsTextSubtitleStream": true, "IsDefault": true,

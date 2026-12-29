@@ -74,7 +74,11 @@ def season(s, n):
     return {"Id": sid, "Name": f"Season {n}", "Type": "Season", "SeriesId": s[0], "SeriesName": s[1], "IndexNumber": n, "ImageTags": {"Primary": "1"}, "ParentBackdropItemId": s[0], "ParentBackdropImageTags": ["b"], "UserData": user(sid)}
 def next_of(s): return next(e for e in episodes(s) if not e["UserData"]["Played"])
 def everything(): return [film(f) for f in FILMS] + [show(s) for s in SHOWS]
+SETS = [("c-ferry", "Tales of the Coast", ["ferry", "glass"]), ("c-orbit", "Night Sky", ["orbit", "copper", "storm"])]
+def box(c): return {"Id": c[0], "Name": c[1], "Type": "BoxSet", "Overview": "Films that belong together.", "ImageTags": {"Primary": "1"}, "UserData": user(c[0], left=len(c[2]))}
 def by_id(id):
+    if id.startswith("c-"): return box(next(c for c in SETS if c[0] == id))
+    if re.fullmatch(r"p\d", id): return {"Id": id, "Name": CAST[int(id[1:])][0], "Type": "Person", "Overview": "Born in a harbour town and on stage since the age of nine. Known for quiet parts in loud films."}
     if id.startswith("e-"): return next(e for e in episodes(next(s for s in SHOWS if s[0] == id.split("-")[1])) if e["Id"] == id)
     if id.startswith("s-"): _, a, n = id.split("-"); return season(next(s for s in SHOWS if s[0] == a), int(n))
     return next((i for i in everything() if i["Id"] == id), None)
@@ -184,13 +188,16 @@ class Handler(BaseHTTPRequestHandler):
             if p.endswith("/Rating"): (liked.add if q.get("likes") == "true" else liked.discard)(m[1])
             return self.send({})
         if p == "/Items":
+            if q.get("includeitemtypes") == "BoxSet": return items([] if os.environ.get("SETS") == "none" else [box(c) for c in SETS])
+            if q.get("parentid", "").startswith("c-"): return items([by_id(i) for i in next(c for c in SETS if c[0] == q["parentid"])[2]])
+            if "personids" in q: return items(episodes(SHOWS[3])[:3] if q["includeitemtypes"] == "Episode" else sorted(map(film, FILMS[int(q["personids"][1:])::2]), key=lambda f: -f["ProductionYear"]))
             if q.get("filters") == "Likes": return items([by_id(i) for i in sorted(liked)])
             if q.get("sortby", "").startswith("CommunityRating"): return items(sorted(everything(), key=lambda i: -(i.get("CommunityRating") or 0)))
             if "searchterm" in q:
                 w = q["searchterm"].lower(); return items([i for i in everything() + [e for s in SHOWS[1:] for e in episodes(s)] if w in i["Name"].lower()][:60])
             return items(sorted((i for i in everything() if i["Type"] in q["includeitemtypes"]), key=lambda i: re.sub("^(the|a) ", "", i["Name"].lower())))
         if m := re.match(r"/Items/([^/]+)/Similar", p): return items([film(f) for f in FILMS if f[0] != m[1]][3:11])
-        if m := re.match(r"/Items/([^/]+)$", p): return self.send(full(by_id(m[1])))
+        if m := re.match(r"/Items/([^/]+)$", p): i = by_id(m[1]); return self.send(full(i) if i["Type"] in ("Movie", "Series", "Episode") else i)
         if p.startswith("/Sessions/Playing"): print(p, body.decode(), flush=True)
         if p.startswith("/MediaSegments/"):
             # INTRO=9: every episode has one, from second 9 to second 60, after a recap. INTRO=fail: the answer is an error.

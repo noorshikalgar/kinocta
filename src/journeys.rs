@@ -304,6 +304,21 @@ fn makes_a_first_watchlist_and_undoes_a_slip(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn follows_an_actor_and_a_collection_and_comes_back(cx: &mut TestAppContext) {
+    let (_fake, _dir, mut app) = signed_in(cx);
+    app.go("films");
+    assert!(app.go("second film").starts_with("Film 2: "));
+    assert_eq!(app.go("first actor"), "Ann Actor: Film 2, Part 7");
+    assert!(app.go("back").starts_with("Film 2: "));
+    assert_eq!(app.go("back"), "films 2");
+
+    assert_eq!(app.go("collections"), "collections 1");
+    assert_eq!(app.go("first collection"), "The films: Film 1, Film 2");
+    app.go("back");
+    assert_eq!(app.go("back"), "films 2");
+}
+
+#[gpui::test]
 fn goes_to_an_episode_and_marks_a_season(cx: &mut TestAppContext) {
     let (_fake, _dir, mut app) = signed_in(cx);
     app.go("shows");

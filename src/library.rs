@@ -17,6 +17,8 @@ pub enum Kind {
     Series,
     Season,
     Episode,
+    /// A collection.
+    BoxSet,
     #[default]
     #[serde(other)]
     Other,
@@ -518,6 +520,34 @@ impl Library {
     /// The seasons of a show, for their marks.
     pub fn seasons(&self, show: &str) -> Result<Vec<Item>> {
         self.list(&format!("/Shows/{}/Seasons", escape(show)))
+    }
+
+    pub fn collections(&self) -> Result<Vec<Item>> {
+        self.list("/Items?includeItemTypes=BoxSet&recursive=true&sortBy=SortName")
+    }
+
+    /// What is in a collection, the oldest first.
+    pub fn collection(&self, id: &str) -> Result<Vec<Item>> {
+        self.list(&format!(
+            "/Items?parentId={}&sortBy=PremiereDate,ProductionYear,SortName",
+            escape(id)
+        ))
+    }
+
+    /// The films and shows somebody is in, the newest first, then single
+    /// episodes of other shows.
+    pub fn with_person(&self, id: &str) -> Result<Vec<Item>> {
+        let by = |what: &str| {
+            self.list(&format!(
+                "/Items?personIds={}&includeItemTypes={what}&recursive=true&sortBy=PremiereDate,ProductionYear,SortName&sortOrder=Descending&limit=300",
+                escape(id)
+            ))
+        };
+        let mut l = by("Movie,Series")?;
+        let mut one = by("Episode")?;
+        one.retain(|e| l.iter().all(|i| Some(&i.id) != e.series_id.as_ref()));
+        l.extend(one);
+        Ok(l)
     }
 
     pub fn search(&self, words: &str) -> Result<Vec<Item>> {

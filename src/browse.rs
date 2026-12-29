@@ -16,7 +16,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::api::{newer, newest_version, Client, Error, Result};
-use crate::library::{Item, Kind, Library, Shape, QUALITIES};
+use crate::library::{Item, Kind, Library, Person, Shape, QUALITIES};
 use crate::motion::{self, Motion, QUICK, TRAVEL};
 use crate::pictures::Pictures;
 use crate::player::{Closed, Player};
@@ -95,6 +95,9 @@ enum Page {
     Search,
     /// One film or show, by id.
     Item(String),
+    Collections,
+    /// Somebody, or a collection, by id.
+    Shelf(String),
     Settings,
 }
 
@@ -166,6 +169,17 @@ impl Sift {
     }
 }
 
+/// The films and shows of one person or collection.
+struct Shelf {
+    name: String,
+    /// `None` for a person without a photo, and for a collection.
+    photo: Option<String>,
+    person: bool,
+    about: Option<String>,
+    items: List,
+    scroll: ScrollHandle,
+}
+
 struct Detail {
     item: Item,
     episodes: List,
@@ -202,11 +216,14 @@ pub struct Browse {
     suggestions: List,
     films: List,
     shows: List,
-    grids: [UniformListScrollHandle; 2],
+    /// Films, shows and collections.
+    grids: [UniformListScrollHandle; 3],
     sifts: [Sift; 2],
     /// The sorted grids. Made again when the list or the wishes change.
     sifted: [Option<Arc<Vec<Item>>>; 2],
     details: HashMap<String, Detail>,
+    collections: List,
+    shelves: HashMap<String, Shelf>,
     query: Entity<InputState>,
     goto: Entity<InputState>,
     goto_error: Option<SharedString>,
@@ -284,10 +301,13 @@ impl Browse {
             grids: [
                 UniformListScrollHandle::new(),
                 UniformListScrollHandle::new(),
+                UniformListScrollHandle::new(),
             ],
             sifts: Default::default(),
             sifted: Default::default(),
             details: HashMap::new(),
+            collections: Load::Wait,
+            shelves: HashMap::new(),
             query,
             goto,
             goto_error: None,
@@ -458,6 +478,67 @@ impl Browse {
         );
     }
 
+    fn load_collections(&mut self, cx: &mut Context<Self>) {
+        if let Load::Bad(_) = self.collections {
+            self.collections = Load::Wait;
+        }
+        self.ask(
+            cx,
+            |l| l.collections(),
+            |this, r, _| this.collections.take(r.map(Arc::new)),
+        );
+    }
+
+    fn load_shelf(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(s) = self.shelves.get_mut(id) else {
+            return;
+        };
+        if let Load::Bad(_) = s.items {
+            s.items = Load::Wait;
+        }
+        let person = s.person;
+        let (a, b) = (id.to_owned(), id.to_owned());
+        self.ask(
+            cx,
+            move |l| match person {
+                true => l.with_person(&a),
+                false => l.collection(&a),
+            },
+            move |this, r, _| {
+                if let Some(s) = this.shelves.get_mut(&b) {
+                    s.items.take(r.map(Arc::new));
+                }
+            },
+        );
+        let (a, b) = (id.to_owned(), id.to_owned());
+        self.ask(
+            cx,
+            move |l| l.item(&a),
+            move |this, r, _| {
+                if let (Ok(i), Some(s)) = (r, this.shelves.get_mut(&b)) {
+                    s.about = i.overview;
+                }
+            },
+        );
+    }
+
+    fn open_shelf(&mut self, id: String, make: impl FnOnce() -> Shelf, cx: &mut Context<Self>) {
+        self.shelves.entry(id.clone()).or_insert_with(make);
+        self.open_page(Page::Shelf(id), cx);
+    }
+
+    fn open_person(&mut self, p: &Person, cx: &mut Context<Self>) {
+        let make = || Shelf {
+            name: p.name.clone(),
+            photo: p.picture(),
+            person: true,
+            about: None,
+            items: Load::Wait,
+            scroll: ScrollHandle::new(),
+        };
+        self.open_shelf(p.id.clone(), make, cx);
+    }
+
     fn load_item(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(d) = self.details.get_mut(id) else {
             return;
@@ -573,7 +654,9 @@ impl Browse {
             return;
         }
         match &page {
-            Page::Item(_) | Page::Search | Page::Settings => self.back.push(self.page.clone()),
+            Page::Item(_) | Page::Search | Page::Settings | Page::Collections | Page::Shelf(_) => {
+                self.back.push(self.page.clone())
+            }
             _ => self.back.clear(),
         }
         self.page = page;
@@ -587,7 +670,12 @@ impl Browse {
         self.note = None;
         match self.page.clone() {
             Page::Home => self.load_home(cx),
-            Page::Films => self.load_all(Kind::Movie, cx),
+            Page::Films => {
+                self.load_all(Kind::Movie, cx);
+                self.load_collections(cx)
+            }
+            Page::Collections => self.load_collections(cx),
+            Page::Shelf(id) => self.load_shelf(&id, cx),
             Page::Shows => self.load_all(Kind::Series, cx),
             Page::Watchlist => self.load_row(WATCHLIST, cx),
             Page::Item(id) => self.load_item(&id, cx),
@@ -608,6 +696,17 @@ impl Browse {
     pub fn open(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
         if item.kind == Kind::Episode {
             return self.play(item, None, window, cx);
+        }
+        if item.kind == Kind::BoxSet {
+            let make = || Shelf {
+                name: item.name.clone(),
+                photo: None,
+                person: false,
+                about: item.overview.clone(),
+                items: Load::Wait,
+                scroll: ScrollHandle::new(),
+            };
+            return self.open_shelf(item.id.clone(), make, cx);
         }
         self.open_details(item, cx);
     }
@@ -718,6 +817,7 @@ impl Browse {
                 .iter_mut()
                 .chain([&mut self.films, &mut self.shows, &mut self.suggestions]);
         let lists = lists.chain(self.found.as_mut());
+        let lists = lists.chain(self.shelves.values_mut().map(|s| &mut s.items));
         for l in lists.chain(self.details.values_mut().map(|d| &mut d.episodes)) {
             if let Load::Ready(l) = l {
                 if l.iter().any(|i| i.id == id) {
@@ -877,6 +977,14 @@ impl Browse {
                 self.found.as_ref().map_or("nothing yet".into(), count)
             ),
             Page::Settings => "settings".into(),
+            Page::Collections => format!("collections {}", count(&self.collections)),
+            Page::Shelf(id) => {
+                let s = &self.shelves[id];
+                let names = s.items.ready().map_or(vec![], |l| {
+                    l.iter().map(|i| i.name.as_str()).collect::<Vec<_>>()
+                });
+                format!("{}: {}", s.name, names.join(", "))
+            }
             Page::Item(id) => {
                 let d = &self.details[id];
                 format!(
@@ -926,6 +1034,20 @@ impl Browse {
                 self.like(&i, cx)
             }
             "back" => self.go_back(cx),
+            "collections" => self.open_page(Page::Collections, cx),
+            "first collection" => {
+                let i = self.collections.ready().unwrap()[0].clone();
+                self.open(i, window, cx)
+            }
+            "second film" => {
+                let i = self.films.ready().unwrap()[1].clone();
+                self.open(i, window, cx)
+            }
+            "first actor" => {
+                let Page::Item(id) = &self.page else { panic!() };
+                let p = self.details[id].item.people[0].clone();
+                self.open_person(&p, cx)
+            }
             "only drama" => {
                 let s = Sift {
                     genre: Some("Drama".into()),
@@ -1269,7 +1391,7 @@ impl Browse {
                     .border_color(rgba(0xffffff00))
                     .group_hover("card", |s| s.border_color(theme::text()))
                     .when_some(i.progress(), |d, p| d.child(ui::progress(p)))
-                    .child(self.keep_button(i, cx))
+                    .when(i.kind != Kind::BoxSet, |d| d.child(self.keep_button(i, cx)))
                     .when(i.user_data.played, |d| {
                         d.child(
                             div()
@@ -1388,15 +1510,27 @@ impl Browse {
             .iter()
             .filter(|p| matches!(p.kind.as_deref(), Some("Actor" | "GuestStar" | "Director")))
             .take(24)
-            .map(|p| {
+            .enumerate()
+            .map(|(k, p)| {
+                let who = p.clone();
+                let tip: SharedString = format!("Films and shows with {}", p.name).into();
                 let role = match p.kind.as_deref() {
                     Some("Director") => "Director".to_owned(),
                     _ => p.role.clone().unwrap_or_default(),
                 };
                 v_flex()
+                    .id(("person", k))
+                    .group("person")
                     .w(px(120.))
                     .flex_shrink_0()
                     .gap_2()
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .tab_index(0)
+                    .focus_visible(|s| s.bg(theme::glass_hover()))
+                    .aria_label(tip.clone())
+                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_person(&who, cx)))
                     .child(
                         match p.picture() {
                             None => ui::face(),
@@ -1404,7 +1538,10 @@ impl Browse {
                         }
                         .w(px(120.))
                         .h(px(160.))
-                        .rounded(px(8.)),
+                        .rounded(px(8.))
+                        .border_2()
+                        .border_color(rgba(0xffffff00))
+                        .group_hover("person", |s| s.border_color(theme::text())),
                     )
                     .child(
                         v_flex()
@@ -1615,6 +1752,22 @@ impl Browse {
                 )
                 .into_any_element();
         }
+        v_flex()
+            .size_full()
+            .child(tools)
+            .child(self.tiles(id, l, &self.grids[n], window, cx))
+            .into_any_element()
+    }
+
+    /// Any number of posters. Only the rows on screen are made.
+    fn tiles(
+        &self,
+        id: &'static str,
+        l: Arc<Vec<Item>>,
+        handle: &UniformListScrollHandle,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         // As many as fit; what is left over goes between them.
         let room = f32::from(window.viewport_size().width) - 48.;
         let across = (((room + 16.) / (POSTER.0 + 16.)) as usize).max(1);
@@ -1643,18 +1796,130 @@ impl Browse {
             }),
         )
         .size_full();
-        let handle = &self.grids[n];
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(list.track_scroll(handle))
+            .vertical_scrollbar(handle)
+    }
+
+    fn collections(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let l = match &self.collections {
+            Load::Bad(e) => return self.trouble(*e, cx).into_any_element(),
+            Load::Wait => Arc::default(),
+            Load::Ready(l) => l.clone(),
+        };
         v_flex()
             .size_full()
-            .child(tools)
+            .child(section("Collections"))
+            .child(self.tiles("collections", l, &self.grids[2], window, cx))
+            .into_any_element()
+    }
+
+    /// Everything of one person or one collection.
+    fn shelf(&self, id: &str, cx: &mut Context<Self>) -> AnyElement {
+        let s = &self.shelves[id];
+        let l = match &s.items {
+            Load::Bad(e) => return self.trouble(*e, cx).into_any_element(),
+            Load::Wait => None,
+            Load::Ready(l) => Some(l.clone()),
+        };
+        let words = match l.as_ref().map(|l| l.len()) {
+            None => String::new(),
+            Some(0) => "Nothing you can see on this server".into(),
+            Some(1) => "1 title on this server".into(),
+            Some(n) => format!("{n} titles on this server"),
+        };
+        let about = s.about.as_deref().map(plain).unwrap_or_default();
+        // As high as the photo from the start: the words come later.
+        let head = h_flex()
+            .px_6()
+            .pt_4()
+            .pb_2()
+            .gap_5()
+            .items_start()
+            .flex_shrink_0()
+            .when(s.person, |d| {
+                d.child(
+                    match &s.photo {
+                        None => ui::face(),
+                        path => ui::art(&self.pictures, path.clone(), cx),
+                    }
+                    .w(px(120.))
+                    .h(px(160.))
+                    .flex_shrink_0()
+                    .rounded(px(8.)),
+                )
+            })
             .child(
-                div()
+                v_flex()
                     .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(list.track_scroll(handle))
-                    .vertical_scrollbar(handle),
-            )
+                    .min_w_0()
+                    .when(s.person, |d| d.h(px(160.)))
+                    .gap_2()
+                    .child(ui::title(s.name.clone()))
+                    .child(div().h(px(20.)).text_color(theme::text_2()).child(words))
+                    .when(!about.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .max_w(px(760.))
+                                .line_clamp(4)
+                                .text_ellipsis()
+                                .child(about),
+                        )
+                    }),
+            );
+        let mut page = v_flex()
+            .id("shelf")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&s.scroll)
+            .pb_6()
+            .child(head);
+        if l.is_none() {
+            page = page.child(
+                h_flex()
+                    .px_6()
+                    .pt_4()
+                    .gap_4()
+                    .overflow_hidden()
+                    .children((0..8).map(|_| ghost(Shape::Poster))),
+            );
+        }
+        let l = l.unwrap_or_default();
+        for episodes in [false, true] {
+            let shape = match episodes {
+                true => Shape::Still,
+                false => Shape::Poster,
+            };
+            let some: Vec<_> = l
+                .iter()
+                .filter(|i| (i.kind == Kind::Episode) == episodes)
+                .map(|i| {
+                    let id = SharedString::from(format!("shelf-{}", i.id));
+                    self.card(id, i, shape, cx)
+                })
+                .collect();
+            if some.is_empty() {
+                continue;
+            }
+            page = page
+                .when(episodes, |p| p.child(section("Single episodes")))
+                .child(
+                    h_flex()
+                        .px_6()
+                        .when(!episodes, |d| d.pt_4())
+                        .gap_4()
+                        .items_start()
+                        .flex_wrap()
+                        .children(some),
+                );
+        }
+        div()
+            .size_full()
+            .child(page)
+            .vertical_scrollbar(&s.scroll)
             .into_any_element()
     }
 
@@ -1815,6 +2080,18 @@ impl Browse {
                     .flex_1()
                     .text_color(theme::text_2())
                     .child(format!("{left} {what}")),
+            )
+            .when(
+                n == 0 && self.collections.ready().is_some_and(|l| !l.is_empty()),
+                |d| {
+                    d.child(
+                        tool("collections", "layers", "Collections".into(), cx)
+                            .tooltip("Films that belong together")
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.open_page(Page::Collections, cx)),
+                            ),
+                    )
+                },
             )
             .child(
                 match now.unwatched {
@@ -2962,6 +3239,8 @@ impl Render for Browse {
             },
             Page::Item(id) => self.detail(&id, window, cx).into_any_element(),
             Page::Settings => self.settings(cx).into_any_element(),
+            Page::Collections => self.collections(window, cx),
+            Page::Shelf(id) => self.shelf(&id, cx),
         };
         div()
             .size_full()
