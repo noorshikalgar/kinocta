@@ -17,7 +17,7 @@ use gpui_kit::*;
 
 use crate::api::{newer, newest_version, Client, Error, Result};
 use crate::lang::{self, Languages, Show};
-use crate::library::{Choice, Item, Kind, Library, Person, Shape, QUALITIES};
+use crate::library::{self, Choice, Item, Kind, Library, Person, Shape, QUALITIES};
 use crate::motion::{self, Motion, QUICK, TRAVEL};
 use crate::pictures::Pictures;
 use crate::player::{Closed, Player};
@@ -212,6 +212,8 @@ struct Detail {
     season: Option<i64>,
     /// The seasons themselves, for the watchlist.
     seasons: Vec<Item>,
+    /// The cast is shown in place of the episodes.
+    cast: bool,
     /// Sound and subtitles for the whole show. `None`: not known yet.
     choice: Option<Choice>,
     /// What there is to choose from, sound and subtitles.
@@ -579,7 +581,20 @@ impl Browse {
             move |l| l.item(&a),
             move |this, r, _| {
                 if let (Ok(i), Some(d)) = (r, this.details.get_mut(&b)) {
+                    if !show {
+                        d.languages = library::languages_of([&i]);
+                    }
                     d.item = i;
+                }
+            },
+        );
+        let (a, b) = (id.to_owned(), id.to_owned());
+        self.ask(
+            cx,
+            move |l| l.read_choice(&a),
+            move |this, r, _| {
+                if let (Ok(c), Some(d)) = (r, this.details.get_mut(&b)) {
+                    d.choice = Some(c);
                 }
             },
         );
@@ -596,16 +611,6 @@ impl Browse {
             );
             return;
         }
-        let (a, b) = (id.to_owned(), id.to_owned());
-        self.ask(
-            cx,
-            move |l| l.read_choice(&a),
-            move |this, r, _| {
-                if let (Ok(c), Some(d)) = (r, this.details.get_mut(&b)) {
-                    d.choice = Some(c);
-                }
-            },
-        );
         let (a, b) = (id.to_owned(), id.to_owned());
         self.ask(
             cx,
@@ -783,6 +788,7 @@ impl Browse {
             rows: Default::default(),
             season: None,
             seasons: vec![],
+            cast: false,
             choice: None,
             languages: Default::default(),
             goal: None,
@@ -1089,6 +1095,21 @@ impl Browse {
                 self.like(&i, cx)
             }
             "back" => self.go_back(cx),
+            "cast" => {
+                let Page::Item(id) = &self.page else { panic!() };
+                self.details.get_mut(id).unwrap().cast = true;
+            }
+            "escape" => {
+                if !self.shut_cast(cx) {
+                    self.go_back(cx)
+                }
+            }
+            "film languages" => {
+                let Page::Item(id) = &self.page else { panic!() };
+                let d = &self.details[id];
+                assert!(d.choice.is_some(), "loaded");
+                assert_eq!(d.languages, [vec!["eng", "jpn"], vec!["eng"]]);
+            }
             "languages" | "show in japanese" | "show as in settings" => {
                 let Page::Item(id) = self.page.clone() else {
                     panic!()
@@ -1190,7 +1211,7 @@ impl Browse {
             }
             "left" if m.alt => self.go_back(cx),
             "escape" => {
-                if !crate::console::shut(cx) {
+                if !crate::console::shut(cx) && !self.shut_cast(cx) {
                     self.focus.focus(window, cx);
                     self.go_back(cx);
                 }
@@ -1581,67 +1602,69 @@ impl Browse {
             )
     }
 
+    /// Everybody worth a card, once the server has told.
+    fn cast(&self, d: &Detail, most: usize, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let all = d.item.people.iter().filter(|p| p.on_screen());
+        all.take(most)
+            .enumerate()
+            .map(|(k, p)| self.person(k, p, cx).into_any_element())
+            .collect()
+    }
+
+    fn person(&self, k: usize, p: &Person, cx: &mut Context<Self>) -> impl IntoElement {
+        let who = p.clone();
+        let tip: SharedString = format!("Films and shows with {}", p.name).into();
+        let role = match p.kind.as_deref() {
+            Some("Director") => "Director".to_owned(),
+            _ => p.role.clone().unwrap_or_default(),
+        };
+        v_flex()
+            .id(("person", k))
+            .group("person")
+            .w(px(120.))
+            .flex_shrink_0()
+            .gap_2()
+            .rounded(px(8.))
+            .cursor_pointer()
+            .tab_index(0)
+            .focus_visible(|s| s.bg(theme::glass_hover()))
+            .aria_label(tip.clone())
+            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+            .on_click(cx.listener(move |this, _, _, cx| this.open_person(&who, cx)))
+            .child(
+                match p.picture() {
+                    None => ui::face(),
+                    path => ui::art(&self.pictures, path, cx),
+                }
+                .w(px(120.))
+                .h(px(160.))
+                .rounded(px(8.))
+                .border_2()
+                .border_color(rgba(0xffffff00))
+                .group_hover("person", |s| s.border_color(theme::text())),
+            )
+            .child(
+                v_flex()
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(p.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .h(px(20.))
+                            .text_size(px(ts::SMALL))
+                            .text_color(theme::text_2())
+                            .child(role),
+                    ),
+            )
+    }
+
     /// Under a film: who plays in it, and what is like it.
     fn below(&self, d: &Detail, cx: &mut Context<Self>) -> Div {
-        let actors: Vec<_> = d
-            .item
-            .people
-            .iter()
-            .filter(|p| matches!(p.kind.as_deref(), Some("Actor" | "GuestStar" | "Director")))
-            .take(24)
-            .enumerate()
-            .map(|(k, p)| {
-                let who = p.clone();
-                let tip: SharedString = format!("Films and shows with {}", p.name).into();
-                let role = match p.kind.as_deref() {
-                    Some("Director") => "Director".to_owned(),
-                    _ => p.role.clone().unwrap_or_default(),
-                };
-                v_flex()
-                    .id(("person", k))
-                    .group("person")
-                    .w(px(120.))
-                    .flex_shrink_0()
-                    .gap_2()
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .tab_index(0)
-                    .focus_visible(|s| s.bg(theme::glass_hover()))
-                    .aria_label(tip.clone())
-                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_person(&who, cx)))
-                    .child(
-                        match p.picture() {
-                            None => ui::face(),
-                            path => ui::art(&self.pictures, path, cx),
-                        }
-                        .w(px(120.))
-                        .h(px(160.))
-                        .rounded(px(8.))
-                        .border_2()
-                        .border_color(rgba(0xffffff00))
-                        .group_hover("person", |s| s.border_color(theme::text())),
-                    )
-                    .child(
-                        v_flex()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(p.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .h(px(20.))
-                                    .text_size(px(ts::SMALL))
-                                    .text_color(theme::text_2())
-                                    .child(role),
-                            ),
-                    )
-                    .into_any_element()
-            })
-            .collect();
+        let actors = self.cast(d, 24, cx);
         let alike: Vec<_> = d
             .similar
             .iter()
@@ -2277,7 +2300,7 @@ impl Browse {
         cx.notify();
     }
 
-    /// The sound or the subtitles of a whole show.
+    /// The sound or the subtitles of a whole show, or of a film.
     fn language_menu(
         &self,
         show: &str,
@@ -2304,9 +2327,13 @@ impl Browse {
         } else {
             words
         };
+        let whole = match d.item.kind {
+            Kind::Series => "show",
+            _ => "film",
+        };
         let tip = match &now {
-            None => format!("{what} for this show: as in Settings"),
-            Some(_) => format!("{what} for this show: {words}"),
+            None => format!("{what} for this {whole}: as in Settings"),
+            Some(_) => format!("{what} for this {whole}: {words}"),
         };
         let mut all: Vec<(String, Option<String>)> = vec![("As in Settings".into(), None)];
         if !audio {
@@ -2439,6 +2466,7 @@ impl Browse {
                         h_flex()
                             .mt_3()
                             .gap_2()
+                            .flex_wrap()
                             .child(
                                 ui::round(
                                     "like",
@@ -2490,17 +2518,36 @@ impl Browse {
                             }),
                     ),
             )
-            .when(show, |v| {
-                v.child(
-                    h_flex()
-                        .mt_3()
-                        .w_full()
-                        .max_w(px(340.))
-                        .gap_2()
-                        .child(self.language_menu(id, d, true, cx))
-                        .child(self.language_menu(id, d, false, cx)),
-                )
-            })
+            .child(
+                h_flex()
+                    .mt_3()
+                    .w_full()
+                    .max_w(px(340.))
+                    .gap_2()
+                    .flex_wrap()
+                    .child(self.language_menu(id, d, true, cx))
+                    .child(self.language_menu(id, d, false, cx))
+                    .when(show && i.people.iter().any(Person::on_screen), |r| {
+                        let button = match d.cast {
+                            true => ui::chip("cast", "Cast", true, cx)
+                                .icon(ui::icon("check").size(px(16.)))
+                                .tooltip("Back to the episodes"),
+                            false => tool("cast", "users", "Cast".into(), cx)
+                                .tooltip("Who is in it, in place of the episodes"),
+                        };
+                        let id = i.id.clone();
+                        r.child(
+                            button
+                                .h(px(40.))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(d) = this.details.get_mut(&id) {
+                                        d.cast = !d.cast;
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
             .when(!show, |v| {
                 v.child(
                     div()
@@ -2531,7 +2578,10 @@ impl Browse {
                         .overflow_y_scroll()
                         .child(about.h_auto()),
                 )
-                .child(self.episodes(id, d, cx));
+                .child(match d.cast {
+                    true => self.cast_page(d, cx),
+                    false => self.episodes(id, d, cx),
+                });
         }
         let narrow = wide < 900.;
         let page = v_flex()
@@ -2554,6 +2604,66 @@ impl Browse {
             .size_full()
             .child(page)
             .vertical_scrollbar(&self.scrolls[2])
+    }
+
+    /// Back to the episodes. Was the cast open?
+    fn shut_cast(&mut self, cx: &mut Context<Self>) -> bool {
+        let Page::Item(id) = &self.page else {
+            return false;
+        };
+        let d = self.details.get_mut(id);
+        let open = d.is_some_and(|d| std::mem::take(&mut d.cast));
+        if open {
+            cx.notify();
+        }
+        open
+    }
+
+    /// The cast of a show, where its episodes were.
+    fn cast_page(&self, d: &Detail, cx: &mut Context<Self>) -> Div {
+        let back = tool("to-episodes", "x", "Episodes".into(), cx)
+            .tooltip("Back to the episodes (Esc)")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.shut_cast(cx);
+            }));
+        let head = h_flex()
+            .h(px(40.))
+            .mb_3()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(ts::SECTION))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Cast"),
+            )
+            .child(back);
+        let people = h_flex()
+            .id("cast-page")
+            .size_full()
+            .items_start()
+            .content_start()
+            .flex_wrap()
+            .gap_4()
+            .pb_6()
+            .overflow_y_scroll()
+            .track_scroll(&d.rows[0])
+            .children(self.cast(d, 60, cx));
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .pt_4()
+            .pr_4()
+            .child(head)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(people)
+                    .vertical_scrollbar(&d.rows[0]),
+            )
     }
 
     fn episodes(&self, id: &str, d: &Detail, cx: &mut Context<Self>) -> Div {

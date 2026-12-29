@@ -178,7 +178,33 @@ pub struct Person {
     primary_image_tag: Option<String>,
 }
 
+/// The languages of these, sound and subtitles, as the files call them.
+pub fn languages_of<'a>(some: impl IntoIterator<Item = &'a Item>) -> [Vec<String>; 2] {
+    let voices = some.into_iter().flat_map(|i| &i.media_sources);
+    let voices = voices.flat_map(|s| &s.media_streams);
+    let mut l: [Vec<String>; 2] = Default::default();
+    for v in voices.filter_map(Stream::voice) {
+        let (code, l) = (lang::of(&v.key), &mut l[usize::from(!v.audio)]);
+        let known = lang::code(code).is_some();
+        if known && !l.iter().any(|c| lang::name(c) == lang::name(code)) {
+            l.push(code.to_owned());
+        }
+    }
+    for l in &mut l {
+        l.sort_by_key(|c| lang::name(c));
+    }
+    l
+}
+
 impl Person {
+    /// In front of the camera, or the director. Not the many others.
+    pub fn on_screen(&self) -> bool {
+        matches!(
+            self.kind.as_deref(),
+            Some("Actor" | "GuestStar" | "Director")
+        )
+    }
+
     pub fn picture(&self) -> Option<String> {
         let tag = self.primary_image_tag.as_ref()?;
         let size = "fillWidth=240&fillHeight=320&quality=90";
@@ -879,20 +905,7 @@ impl Library {
         if let Ok(Some(next)) = self.next_of(show) {
             some.extend(self.item(&next.id));
         }
-        let voices = some.iter().flat_map(|i| &i.media_sources);
-        let voices = voices.flat_map(|s| &s.media_streams);
-        let mut l: [Vec<String>; 2] = Default::default();
-        for v in voices.filter_map(Stream::voice) {
-            let (code, l) = (lang::of(&v.key), &mut l[usize::from(!v.audio)]);
-            let known = lang::code(code).is_some();
-            if known && !l.iter().any(|c| lang::name(c) == lang::name(code)) {
-                l.push(code.to_owned());
-            }
-        }
-        for l in &mut l {
-            l.sort_by_key(|c| lang::name(c));
-        }
-        Ok(l)
+        Ok(languages_of(&some))
     }
 
     pub fn read_choice(&self, id: &str) -> Result<Choice> {

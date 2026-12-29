@@ -344,6 +344,23 @@ fn picks_a_language_for_a_whole_show(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn opens_and_leaves_the_cast_of_a_show(cx: &mut TestAppContext) {
+    let (_fake, _dir, mut app) = signed_in(cx);
+    app.go("shows");
+    let there = app.go("first show");
+    app.go("cast");
+    assert_eq!(app.go("first actor"), "Ann Actor: Film 2, Part 7");
+    // Back to the cast, then to the episodes, then away.
+    assert_eq!(app.go("back"), there);
+    assert_eq!(app.go("escape"), there);
+    assert_eq!(app.go("escape"), "shows 1");
+
+    app.go("films");
+    app.go("second film");
+    app.go("film languages");
+}
+
+#[gpui::test]
 fn follows_an_actor_and_a_collection_and_comes_back(cx: &mut TestAppContext) {
     let (_fake, _dir, mut app) = signed_in(cx);
     app.go("films");

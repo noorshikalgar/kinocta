@@ -290,7 +290,11 @@ impl State {
                 let none = r#"{"CustomPrefs":{"theirs":"1"}}"#.to_owned();
                 (200, self.wishes.get(path).cloned().unwrap_or(none))
             }
-            "/Items/long" => (200, show.to_string()),
+            "/Items/long" => {
+                let mut s = show;
+                s["People"] = json!([{"Id": "p1", "Name": "Ann Actor", "Role": "Bo", "Type": "Actor"}]);
+                (200, s.to_string())
+            }
             "/Items/f1" => (200, film(1).to_string()),
             "/Items/f2" => {
                 let mut f = film(2);

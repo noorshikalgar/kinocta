@@ -1259,7 +1259,8 @@ impl Player {
         }
     }
 
-    /// Small gaps in the seek bar where chapters begin.
+    /// Small signs on the seek bar where chapters begin. They stand out above
+    /// and below it: a gap alone gets lost on a dark film.
     fn chapter_marks(&self) -> Vec<Div> {
         let wide = f32::from(self.seek_place.get().size.width);
         if self.length <= 0. || wide <= 0. {
@@ -1275,11 +1276,13 @@ impl Player {
             .map(|at| {
                 div()
                     .absolute()
-                    .left(px(at - 1.))
-                    .top(px(8.))
-                    .w(px(3.))
-                    .h(px(8.))
+                    .left(px(at - 2.))
+                    .top(px(5.))
+                    .w(px(4.))
+                    .h(px(14.))
+                    .px(px(1.))
                     .bg(rgb(0x0b0c0e))
+                    .child(div().size_full().bg(theme::text()))
             })
             .collect()
     }
