@@ -8,9 +8,9 @@ use crate::library::Choice;
 use crate::session::Store;
 use crate::shell::Shell;
 
-struct App {
+pub(crate) struct App {
     shell: Entity<Shell>,
-    cx: VisualTestContext,
+    pub(crate) cx: VisualTestContext,
 }
 
 fn open(store: &Store, cx: &mut TestAppContext) -> App {
@@ -29,7 +29,7 @@ fn open(store: &Store, cx: &mut TestAppContext) -> App {
 }
 
 impl App {
-    fn settle(&mut self) {
+    pub(crate) fn settle(&mut self) {
         self.cx.run_until_parked();
     }
 
@@ -220,7 +220,7 @@ fn switches_between_servers(cx: &mut TestAppContext) {
 
 impl App {
     /// Does one thing on a page and tells what is there afterwards.
-    fn go(&mut self, to: &str) -> String {
+    pub(crate) fn go(&mut self, to: &str) -> String {
         let b = self.shell.read_with(&self.cx, |s, _| s.browse());
         if !to.is_empty() {
             b.update_in(&mut self.cx, |b, w, cx| b.test_go(to, w, cx));
@@ -234,7 +234,7 @@ impl App {
     }
 }
 
-fn signed_in(cx: &mut TestAppContext) -> (Fake, tempfile::TempDir, App) {
+pub(crate) fn signed_in(cx: &mut TestAppContext) -> (Fake, tempfile::TempDir, App) {
     let (fake, (dir, store)) = (Fake::start(), store());
     let mut app = open(&store, cx);
     app.type_address(&fake.address());

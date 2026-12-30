@@ -406,7 +406,7 @@ impl Corner {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(name),
                 )
-                .child(h_flex().gap_1().occlude().child(shape).child(p.doors(cx)));
+                .child(held(h_flex()).gap_1().child(shape).child(p.doors(cx)));
             let bottom = v_flex()
                 .absolute()
                 .bottom_0()
@@ -416,7 +416,7 @@ impl Corner {
                 .pb_2()
                 .items_center()
                 .bg(super::shade(0., 0xe6))
-                .child(p.small_buttons(cx).occlude())
+                .child(held(p.small_buttons(cx)))
                 .child(
                     div()
                         .w_full()
@@ -474,8 +474,7 @@ impl Corner {
                                 ),
                         )
                         .child(
-                            h_flex()
-                                .occlude()
+                            held(h_flex())
                                 .flex_shrink_0()
                                 .child(p.pause_button(cx))
                                 .child(shape)
@@ -518,7 +517,6 @@ impl Corner {
                 let d = div()
                     .id(("grip", usize::from(right) + 2 * usize::from(below)))
                     .absolute()
-                    .occlude()
                     .size(px(GRIP));
                 let d = if right { d.right_0() } else { d.left_0() };
                 let d = if below { d.bottom_0() } else { d.top_0() };
@@ -529,12 +527,20 @@ impl Corner {
                 d.on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, w, cx| {
+                        cx.stop_propagation();
                         this.take(Grab::Size(!right, !below), w, cx);
                     }),
                 )
             })
             .collect()
     }
+}
+
+/// Buttons: a press on them does not take the window along. They must not
+/// `occlude`: then the mouse would not be over the window any more, and the
+/// buttons would go away under it.
+fn held(buttons: Div) -> Div {
+    buttons.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 
 /// How far the film is, along the lower edge.
@@ -594,5 +600,42 @@ impl Render for Corner {
             .children(film)
             .children(self.away.map(|s| self.tab(s)))
             .children(grips)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::component::Root;
+    use gpui_kit::{point, px, Modifiers, TestAppContext, VisualTestContext};
+
+    use super::Corner;
+    use crate::journeys::signed_in;
+
+    #[gpui::test]
+    fn its_buttons_stay_under_the_mouse(cx: &mut TestAppContext) {
+        let (_fake, _dir, mut app) = signed_in(cx);
+        app.go("films");
+        app.go("second film");
+        app.go("play");
+        app.go("corner");
+        let main = app.cx.update(|w, _| w.window_handle());
+        let small = app.cx.windows().into_iter().find(|w| *w != main).unwrap();
+        let mut cx = VisualTestContext::from_window(small, &app.cx);
+        let corner = cx.update(|w, cx| {
+            let view = Root::read(w, cx).view().clone();
+            view.downcast::<Corner>().ok().unwrap()
+        });
+        let wide = cx.update(|w, _| w.viewport_size().width);
+        let (picture, minus) = (point(px(100.), px(90.)), point(wide - px(112.), px(24.)));
+        let none = Modifiers::default();
+        cx.simulate_mouse_move(picture, None, none);
+        assert!(corner.read_with(&cx, |c, _| c.over));
+        cx.simulate_mouse_move(minus, None, none);
+        assert!(
+            corner.read_with(&cx, |c, _| c.over),
+            "it takes the button away"
+        );
+        cx.simulate_click(minus, none);
+        assert!(corner.read_with(&cx, |c, _| c.pill && c.hold.is_none()));
     }
 }
