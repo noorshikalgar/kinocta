@@ -373,6 +373,13 @@ fn looks_around_while_a_film_plays(cx: &mut TestAppContext) {
         assert!(app.go("shows").starts_with("shows"));
         assert_eq!(app.go("grow"), big);
     }
+    // From its own window into the bar.
+    app.go("corner");
+    assert_eq!(app.cx.windows().len(), 2);
+    app.go("bar");
+    assert_eq!(app.cx.windows().len(), 1);
+    app.go("grow");
+
     // The button of the film that is on leads back to it.
     app.go("bar");
     app.go("films");

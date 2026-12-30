@@ -36,10 +36,6 @@ impl Player {
         matches!(self.place, Place::Full)
     }
 
-    pub fn in_bar(&self) -> bool {
-        matches!(self.place, Place::Bar)
-    }
-
     pub fn plays(&self, id: &str) -> bool {
         self.item().id == id
     }
@@ -60,6 +56,7 @@ impl Player {
         if self.panel.is_some() {
             self.shut(cx);
         }
+        self.leave_corner(cx);
         self.on_bar = false;
         self.on_seek = false;
         self.peek_at(None, cx);
@@ -251,14 +248,16 @@ impl Player {
         self.shape
     }
 
-    /// The bar under the pages.
+    /// The bar under the pages. While the film is in its own window, it says
+    /// so and has the way back.
     pub fn bar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         if self.curtain.moving() {
             window.request_animation_frame();
         }
         let (name, more) = self.words(false);
         let failed = matches!(self.state, State::Failed(..));
-        let skip = self.part().map(|(p, _)| {
+        let out = matches!(self.place, Place::Corner(_));
+        let skip = self.part().filter(|_| !out).map(|(p, _)| {
             ui::quiet("small-skip", cx)
                 .h(px(36.))
                 .px(px(14.))
@@ -275,6 +274,16 @@ impl Player {
         let words = v_flex()
             .flex_1()
             .min_w_0()
+            .when(out, |d| {
+                d.child(
+                    h_flex()
+                        .gap_1()
+                        .text_size(px(ts::SMALL))
+                        .text_color(theme::text_2())
+                        .child(ui::icon("picture-in-picture-2").size(px(14.)))
+                        .child(div().truncate().child("In the small window")),
+                )
+            })
             .child(
                 div()
                     .truncate()
@@ -291,13 +300,54 @@ impl Player {
                     })
                     .child(more),
             );
+        let picture = match out {
+            true => {
+                let art = self.item().picture(Shape::Backdrop);
+                ui::art(&self.pictures, art, cx).bg(theme::panel())
+            }
+            // Nothing is painted here: the video is under the window.
+            false => self.screen(cx),
+        };
+        let buttons = match out {
+            true => h_flex()
+                .gap_1()
+                .flex_shrink_0()
+                .child(
+                    ui::quiet("small-back", cx)
+                        .h(px(36.))
+                        .px(px(14.))
+                        .mr_1()
+                        .icon(ui::icon("maximize-2").size(px(16.)))
+                        .label("Bring it back")
+                        .on_click(cx.listener(|this, _, _, cx| this.grow(cx))),
+                )
+                .child(self.pause_button(cx))
+                .child(
+                    ui::round("small-in", "panel-bottom", "Show it in this bar", cx)
+                        .on_click(cx.listener(|this, _, w, cx| this.shrink(Escape::Bar, w, cx))),
+                )
+                .child(self.close_button(cx)),
+            false => h_flex()
+                .gap_3()
+                .flex_shrink_0()
+                .child(self.small_buttons(cx))
+                .child(
+                    ui::round(
+                        "small-out",
+                        "picture-in-picture-2",
+                        "Small window in front of everything",
+                        cx,
+                    )
+                    .on_click(cx.listener(|this, _, w, cx| this.shrink(Escape::Corner, w, cx))),
+                )
+                .child(self.doors(cx)),
+        };
         h_flex()
             .h(px(BAR))
             .w_full()
             .flex_shrink_0()
-            // Nothing is painted here: the video is under the window.
             .child(
-                self.screen(cx)
+                picture
                     .id("small-screen")
                     .relative()
                     .h_full()
@@ -322,21 +372,7 @@ impl Player {
                             .gap_3()
                             .child(words)
                             .children(skip)
-                            .child(self.small_buttons(cx))
-                            .child(
-                                ui::round(
-                                    "small-out",
-                                    "picture-in-picture-2",
-                                    "Small window in front of everything",
-                                    cx,
-                                )
-                                .on_click(
-                                    cx.listener(|this, _, w, cx| {
-                                        this.shrink(Escape::Corner, w, cx)
-                                    }),
-                                ),
-                            )
-                            .child(self.doors(cx)),
+                            .child(buttons),
                     ),
             )
     }

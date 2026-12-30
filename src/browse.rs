@@ -1037,9 +1037,10 @@ impl Browse {
         self.player.as_ref().is_some_and(|p| p.0.read(cx).full())
     }
 
-    /// Is the film in a bar under the page?
+    /// Is there a bar with the film under the page? Also when the film is in
+    /// its own window: somebody who comes back finds it here.
     pub fn with_bar(&self, cx: &App) -> bool {
-        self.player.as_ref().is_some_and(|p| p.0.read(cx).in_bar())
+        self.player.as_ref().is_some_and(|p| !p.0.read(cx).full())
     }
 
     /// The height there is for a page.
