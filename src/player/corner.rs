@@ -380,9 +380,14 @@ impl Corner {
             .on_click(cx.listener(move |this, _, w, cx| this.set_pill(on, w, cx)))
     }
 
+    /// The hand can be faster than the window it holds.
+    fn shows_buttons(&self) -> bool {
+        self.over || self.hold.is_some()
+    }
+
     fn picture(&self, p: &Entity<Player>, cx: &mut Context<Self>) -> Div {
         let shape = self.shape_button(cx);
-        let over = self.over;
+        let over = self.shows_buttons();
         p.update(cx, |p, cx| {
             let (name, more) = p.words(false);
             // Something to see and to click as long as nothing moves.
@@ -606,14 +611,12 @@ impl Render for Corner {
 #[cfg(test)]
 mod tests {
     use gpui_kit::component::Root;
-    use gpui_kit::{point, px, Modifiers, TestAppContext, VisualTestContext};
+    use gpui_kit::{point, px, Entity, Modifiers, TestAppContext, VisualTestContext};
 
-    use super::Corner;
-    use crate::journeys::signed_in;
+    use super::{Corner, Grab};
+    use crate::journeys::{signed_in, App};
 
-    #[gpui::test]
-    fn its_buttons_stay_under_the_mouse(cx: &mut TestAppContext) {
-        let (_fake, _dir, mut app) = signed_in(cx);
+    fn small_window(app: &mut App) -> (VisualTestContext, Entity<Corner>) {
         app.go("films");
         app.go("second film");
         app.go("play");
@@ -625,6 +628,13 @@ mod tests {
             let view = Root::read(w, cx).view().clone();
             view.downcast::<Corner>().ok().unwrap()
         });
+        (cx, corner)
+    }
+
+    #[gpui::test]
+    fn its_buttons_stay_under_the_mouse(cx: &mut TestAppContext) {
+        let (_fake, _dir, mut app) = signed_in(cx);
+        let (mut cx, corner) = small_window(&mut app);
         let wide = cx.update(|w, _| w.viewport_size().width);
         let (picture, minus) = (point(px(100.), px(90.)), point(wide - px(112.), px(24.)));
         let none = Modifiers::default();
@@ -637,5 +647,16 @@ mod tests {
         );
         cx.simulate_click(minus, none);
         assert!(corner.read_with(&cx, |c, _| c.pill && c.hold.is_none()));
+    }
+
+    #[gpui::test]
+    fn its_buttons_stay_while_it_is_held(cx: &mut TestAppContext) {
+        let (_fake, _dir, mut app) = signed_in(cx);
+        let (mut cx, corner) = small_window(&mut app);
+        // The hand has run ahead of it.
+        corner.update(&mut cx, |c, _| c.over = false);
+        assert!(!corner.read_with(&cx, |c, _| c.shows_buttons()));
+        corner.update_in(&mut cx, |c, w, cx| c.take(Grab::Size(false, false), w, cx));
+        assert!(corner.read_with(&cx, |c, _| c.shows_buttons()));
     }
 }
