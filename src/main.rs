@@ -7,6 +7,7 @@ mod browse;
 mod connect;
 mod console;
 mod debug;
+mod desk;
 mod details;
 mod discover;
 #[cfg(any(test, debug_assertions))]

@@ -5,7 +5,40 @@ use serde::{Deserialize, Serialize};
 
 use crate::lang::{self, Languages};
 use crate::library::QUALITIES;
+use crate::player::NARROW;
 use crate::session::Store;
+
+/// How the small window was the last time.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Small {
+    /// Its upper left corner, in the pixels of the screen.
+    pub at: Option<(i32, i32)>,
+    pub wide: f32,
+    /// Only a bar, with a very small picture.
+    pub pill: bool,
+}
+
+impl Default for Small {
+    fn default() -> Self {
+        Self {
+            at: None,
+            wide: 400.,
+            pill: false,
+        }
+    }
+}
+
+/// What Esc does with a film that is playing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Escape {
+    /// It goes on in a bar under the pages.
+    #[default]
+    Bar,
+    /// It goes on in a small window.
+    Corner,
+    Close,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -16,6 +49,8 @@ pub struct Settings {
     pub subtitle_size: i32,
     pub languages: Languages,
     pub play_next: bool,
+    pub escape: Escape,
+    pub small: Small,
     pub skip_intros: bool,
     pub skip_recaps: bool,
     pub check_updates: bool,
@@ -30,6 +65,8 @@ impl Default for Settings {
             subtitle_size: 100,
             languages: Languages::default(),
             play_next: true,
+            escape: Escape::default(),
+            small: Small::default(),
             skip_intros: false,
             skip_recaps: false,
             check_updates: false,
@@ -45,6 +82,7 @@ impl Settings {
             self.quality = 0;
         }
         self.subtitle_size = self.subtitle_size.clamp(50, 200);
+        self.small.wide = self.small.wide.clamp(NARROW, 2000.);
         for l in [&mut self.languages.audio, &mut self.languages.subtitles] {
             let mut kept: Vec<String> = vec![];
             for code in l.iter().filter_map(|c| lang::code(c)) {

@@ -23,9 +23,16 @@ use crate::media;
 use crate::motion::{Motion, QUICK};
 use crate::mpv::{pane, Event, Mpv, Rect, Track};
 use crate::pictures::{self, Pictures};
-use crate::settings;
+use crate::settings::{self, Escape};
 use crate::theme::{self, size as ts};
 use crate::ui;
+
+mod corner;
+mod small;
+
+pub use corner::NARROW;
+use small::Place;
+pub use small::{Moved, BAR};
 
 const TICK: Duration = Duration::from_millis(100);
 /// The controls leave after this long without the mouse.
@@ -140,7 +147,8 @@ impl Sleep {
 }
 
 /// The player is done. What was seen, as (id, seconds, watched to the end).
-pub struct Closed(pub Vec<(String, f64, bool)>);
+/// And whether it filled the window.
+pub struct Closed(pub Vec<(String, f64, bool)>, pub bool);
 
 type Report = (&'static str, String, String, Option<String>, f64, bool);
 
@@ -237,6 +245,13 @@ pub struct Player {
     subtitles: Vec<Beside>,
     shown: bool,
     stage: Rc<Stage>,
+    place: Place,
+    /// The big window: the system's number for it, and ours.
+    home: (isize, AnyWindowHandle),
+    /// Of the picture, wide by high, once it is known.
+    shape: Option<f32>,
+    /// The second the small player shows.
+    second: i64,
     list: UniformListScrollHandle,
     choices: ScrollHandle,
     focus: FocusHandle,
@@ -258,11 +273,14 @@ fn mark_words(m: &Mark) -> String {
     format!("{name} {} to {}", ui::clock(m.start()), ui::clock(m.end()))
 }
 
-/// Where the video is: under our whole window. It never moves for controls.
+/// Where the video is: under our whole window, or under the small player. It
+/// never moves for controls.
 #[derive(Default)]
 struct Stage {
     pane: Cell<Option<isize>>,
     now: Cell<Option<Rect>>,
+    /// The window the video belongs in.
+    host: Cell<isize>,
 }
 
 impl Stage {
@@ -430,7 +448,14 @@ impl Player {
             asked: None,
             subtitles: vec![],
             shown: false,
-            stage: Rc::default(),
+            stage: Rc::new(Stage {
+                host: Cell::new(pane::of(window)),
+                ..Default::default()
+            }),
+            place: Place::Full,
+            home: (pane::of(window), window.window_handle()),
+            shape: None,
+            second: 0,
             list: UniformListScrollHandle::new(),
             choices: ScrollHandle::new(),
             focus,
@@ -779,6 +804,8 @@ impl Player {
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.leave(false);
         self.keep_now(cx);
+        let full = self.full();
+        self.leave_corner(cx);
         if window.is_fullscreen() {
             window.toggle_fullscreen();
         }
@@ -786,7 +813,7 @@ impl Player {
         self.engine = None;
         self.forget_sheets(cx);
         pane::pointer(true);
-        cx.emit(Closed(std::mem::take(&mut self.seen)));
+        cx.emit(Closed(std::mem::take(&mut self.seen), full));
     }
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -944,6 +971,21 @@ impl Player {
         if self.panel == Some(Panel::Info) && self.facts_at.elapsed() > Duration::from_secs(1) {
             self.read_facts(cx);
             changed = true;
+        }
+        if !self.full() {
+            // The time left goes down in the small player.
+            let second = self.position as i64;
+            if second != self.second && self.state == State::Playing {
+                let shape = self.engine.as_ref().and_then(Mpv::shape);
+                self.shape = shape.or(self.shape);
+            }
+            changed |= second != self.second;
+            self.second = second;
+            self.uncover();
+            if changed {
+                cx.notify();
+            }
+            return;
         }
         let bars = if self.resting() { 0. } else { 1. };
         let card = if self.next().is_some() && self.sleep != Sleep::Episode && self.at_the_end() {
@@ -1208,6 +1250,7 @@ impl Player {
         let Some(e) = &self.engine else { return };
         if self.stage.pane.get() != Some(e.pane()) {
             self.stage.pane.set(Some(e.pane()));
+            pane::adopt(e.pane(), self.stage.host.get());
             self.stage.apply();
             self.shown = false;
         }
@@ -1346,6 +1389,7 @@ impl Player {
             "i" => self.show(Panel::Info, cx),
             "q" => self.show(Panel::Quality, cx),
             "t" => self.show(Panel::Pace, cx),
+            "w" => return self.shrink(Escape::Corner, window, cx),
             "pageup" => self.jump(false),
             "pagedown" => self.jump(true),
             "[" => self.set_speed(self.speed.saturating_sub(1), cx),
@@ -1358,7 +1402,7 @@ impl Player {
                 } else if window.is_fullscreen() {
                     self.full_screen(window);
                 } else {
-                    return self.close(window, cx);
+                    return self.step_back(window, cx);
                 }
             }
             _ => return,
@@ -1444,7 +1488,7 @@ impl Player {
                     .gap_3()
                     .child(
                         ui::round("back", "arrow-left", "Back to the library (Esc)", cx)
-                            .on_click(cx.listener(|this, _, w, cx| this.close(w, cx))),
+                            .on_click(cx.listener(|this, _, w, cx| this.step_back(w, cx))),
                     )
                     .child(
                         div()
@@ -1755,6 +1799,12 @@ impl Player {
             .child(door(Panel::Quality, "gauge", "Quality (Q)", cx))
             .child(door(Panel::Pace, "timer", "Speed and sleep timer (T)", cx))
             .child(door(Panel::Info, "info", "About this file (I)", cx))
+            .when(window.viewport_size().width > px(900.), |d| {
+                d.child(
+                    ui::round("small", "picture-in-picture-2", "Small window (W)", cx)
+                        .on_click(cx.listener(|this, _, w, cx| this.shrink(Escape::Corner, w, cx))),
+                )
+            })
             .child(
                 ui::round(
                     "full",

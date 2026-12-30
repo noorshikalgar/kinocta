@@ -431,6 +431,12 @@ impl Mpv {
         }
     }
 
+    /// How wide the picture is for its height, on the screen.
+    pub fn shape(&self) -> Option<f32> {
+        let s: f32 = self.get("video-params/aspect")?.parse().ok()?;
+        s.is_finite().then_some(s.clamp(0.5, 2.8))
+    }
+
     pub fn pane(&self) -> isize {
         self.pane.id()
     }
@@ -486,12 +492,27 @@ pub mod pane {
     /// the mouse goes straight through to our own window.
     pub struct Pane(isize);
 
+    /// The system's own number for one of our windows, 0 if it has none.
+    pub fn of(window: &gpui_kit::Window) -> isize {
+        match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+            _ => 0,
+        }
+    }
+
+    /// Moves the video into another of our windows.
+    pub fn adopt(id: isize, window: isize) {
+        if window != 0 {
+            unsafe { SetParent(id as _, window as _) };
+        }
+    }
+
     impl Pane {
         pub fn new(window: &gpui_kit::Window) -> Option<Self> {
-            let RawWindowHandle::Win32(h) = HasWindowHandle::window_handle(window).ok()?.as_raw()
-            else {
+            let window = of(window);
+            if window == 0 {
                 return None;
-            };
+            }
             let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
             let pane = unsafe {
                 CreateWindowExW(
@@ -503,7 +524,7 @@ pub mod pane {
                     0,
                     16,
                     9,
-                    h.hwnd.get() as _,
+                    window as _,
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
                     std::ptr::null(),
@@ -558,6 +579,12 @@ pub mod pane {
     }
 
     pub fn arrange(_: isize, _: super::Rect) {}
+
+    pub fn of(_: &gpui_kit::Window) -> isize {
+        0
+    }
+
+    pub fn adopt(_: isize, _: isize) {}
 
     pub fn pointer(_: bool) {}
 

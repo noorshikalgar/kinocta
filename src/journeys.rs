@@ -361,6 +361,38 @@ fn opens_and_leaves_the_cast_of_a_show(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn looks_around_while_a_film_plays(cx: &mut TestAppContext) {
+    let (_fake, _dir, mut app) = signed_in(cx);
+    app.go("films");
+    app.go("second film");
+    let big = app.go("play");
+    assert!(big.starts_with("player "), "{big}");
+    for how in ["bar", "corner"] {
+        let page = app.go(how);
+        assert!(!page.starts_with("player"), "{page}");
+        assert!(app.go("shows").starts_with("shows"));
+        assert_eq!(app.go("grow"), big);
+    }
+    // The button of the film that is on leads back to it.
+    app.go("bar");
+    app.go("films");
+    app.go("second film");
+    assert_eq!(app.go("play"), big);
+
+    // Another film takes its place, also when it was in the small window.
+    app.go("corner");
+    app.go("shows");
+    app.go("first show");
+    let other = app.go("play");
+    assert!(other.starts_with("player The long one"), "{other}");
+    assert_eq!(app.cx.windows().len(), 1, "the small window is gone");
+
+    // Closed from the bar, the page stays.
+    let page = app.go("bar");
+    assert_eq!(app.go("leave"), page);
+}
+
+#[gpui::test]
 fn follows_an_actor_and_a_collection_and_comes_back(cx: &mut TestAppContext) {
     let (_fake, _dir, mut app) = signed_in(cx);
     app.go("films");

@@ -20,9 +20,9 @@ use crate::lang::{self, Languages, Show};
 use crate::library::{self, Choice, Item, Kind, Library, Person, Shape, QUALITIES};
 use crate::motion::{self, Motion, QUICK, TRAVEL};
 use crate::pictures::Pictures;
-use crate::player::{Closed, Player};
+use crate::player::{Closed, Moved, Player, BAR};
 use crate::session::Session;
-use crate::settings::{self, Settings};
+use crate::settings::{self, Escape, Settings};
 use crate::theme::{self, size as ts};
 use crate::{ui, APP_NAME, HOME, VERSION};
 
@@ -168,6 +168,20 @@ impl Sift {
     }
 }
 
+const ESCAPES: [(Escape, &str, &str); 3] = [
+    (
+        Escape::Bar,
+        "Small bar",
+        "It goes on in a bar at the bottom of the window.",
+    ),
+    (
+        Escape::Corner,
+        "Small window",
+        "It goes on in the corner, in front of everything. You can move it.",
+    ),
+    (Escape::Close, "Close", "It stops, and your place is kept."),
+];
+
 const SHOWS: [(Show, &str, &str); 4] = [
     (
         Show::File,
@@ -273,7 +287,7 @@ pub struct Browse {
     /// one of them.
     asking: usize,
     missed: Option<Error>,
-    player: Option<(Entity<Player>, Subscription)>,
+    player: Option<(Entity<Player>, [Subscription; 3])>,
     focus: FocusHandle,
     _watch: Vec<Subscription>,
 }
@@ -300,8 +314,8 @@ impl Browse {
             // The thing with the focus went away, like the player's controls
             // in full screen. Without this no key would work any more.
             cx.on_focus_lost(window, |this, window, cx| match &this.player {
-                Some((p, _)) => p.read(cx).focus_handle(cx).focus(window, cx),
-                None => this.focus.focus(window, cx),
+                Some((p, _)) if p.read(cx).full() => p.read(cx).focus_handle(cx).focus(window, cx),
+                _ => this.focus.focus(window, cx),
             }),
             cx.subscribe(&query, |this, _, e: &InputEvent, cx| {
                 if let InputEvent::Change = e {
@@ -802,6 +816,14 @@ impl Browse {
         self.open_page(Page::Item(id), cx);
     }
 
+    /// Ends the film that is on. What was seen is still written down.
+    pub fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((p, watch)) = self.player.take() {
+            p.update(cx, |p, cx| p.close(window, cx));
+            watch.into_iter().for_each(Subscription::detach);
+        }
+    }
+
     /// `start`: seconds, or `None` to go on where the person stopped.
     fn play(
         &mut self,
@@ -810,6 +832,12 @@ impl Browse {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let same = |p: &Entity<Player>| start.is_none() && p.read(cx).plays(&item.id);
+        if let Some((p, _)) = self.player.as_ref().filter(|p| same(&p.0)) {
+            // It is on already, in the small player.
+            return p.clone().update(cx, |p, cx| p.grow(cx));
+        }
+        self.stop(window, cx);
         let start = start.unwrap_or(item.position());
         let show = item
             .series_id
@@ -841,16 +869,22 @@ impl Browse {
         };
         let (library, pictures) = (self.library.clone(), self.pictures.clone());
         let player = cx.new(|cx| Player::new(library, pictures, queue, at, start, window, cx));
-        let closed = cx.subscribe_in(&player, window, |this, _, e: &Closed, window, cx| {
-            this.player = None;
-            this.turn += 1;
+        let closed = cx.subscribe_in(&player, window, |this, p, e: &Closed, window, cx| {
+            // Another film may have taken its place already.
+            if this.player.as_ref().is_some_and(|now| now.0 == *p) {
+                this.player = None;
+            }
+            // Behind a small player the page is there already.
+            this.turn += usize::from(e.1);
             for (id, at, done) in &e.0 {
                 this.patch(id, |i| {
                     i.set_position(*at);
                     i.user_data.played |= *done;
                 });
             }
-            this.focus.focus(window, cx);
+            if !this.immersive(cx) {
+                this.focus.focus(window, cx);
+            }
             // The server needs a moment to write down where we stopped.
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
@@ -866,7 +900,18 @@ impl Browse {
             .detach();
             cx.notify();
         });
-        self.player = Some((player, closed));
+        let moved = cx.subscribe_in(&player, window, |this, p, _: &Moved, window, cx| {
+            if this.player.as_ref().is_none_or(|now| now.0 != *p) {
+                return;
+            }
+            match p.read(cx).full() {
+                true => p.read(cx).focus_handle(cx).focus(window, cx),
+                false => this.focus.focus(window, cx),
+            }
+            cx.notify();
+        });
+        let drawn = cx.observe(&player, |_, _, cx| cx.notify());
+        self.player = Some((player, [closed, moved, drawn]));
         cx.notify();
     }
 
@@ -988,8 +1033,19 @@ impl Browse {
     }
 
     /// The player wants the whole window, title bar and all.
-    pub fn immersive(&self) -> bool {
-        self.player.is_some()
+    pub fn immersive(&self, cx: &App) -> bool {
+        self.player.as_ref().is_some_and(|p| p.0.read(cx).full())
+    }
+
+    /// Is the film in a bar under the page?
+    pub fn with_bar(&self, cx: &App) -> bool {
+        self.player.as_ref().is_some_and(|p| p.0.read(cx).in_bar())
+    }
+
+    /// The height there is for a page.
+    fn tall(&self, window: &Window, cx: &App) -> f32 {
+        let bar = if self.with_bar(cx) { BAR } else { 0. };
+        f32::from(window.viewport_size().height) - bar
     }
 
     /// Is a refresh still going on, and what does the page complain about?
@@ -1002,7 +1058,8 @@ impl Browse {
     /// The page in words, for the journey tests.
     #[cfg(test)]
     pub fn describe(&self, cx: &App) -> String {
-        if let Some((p, _)) = &self.player {
+        let on = self.player.as_ref().filter(|p| p.0.read(cx).full());
+        if let Some((p, _)) = on {
             return p.read(cx).describe();
         }
         let count = |l: &List| match l {
@@ -1178,6 +1235,19 @@ impl Browse {
             "first resume" => {
                 let i = self.rows[0].ready().unwrap()[0].clone();
                 self.open(i, window, cx)
+            }
+            "bar" | "corner" => {
+                let p = self.player.as_ref().unwrap().0.clone();
+                let how = if to == "bar" {
+                    Escape::Bar
+                } else {
+                    Escape::Corner
+                };
+                p.update(cx, |p, cx| p.shrink(how, window, cx))
+            }
+            "grow" => {
+                let p = self.player.as_ref().unwrap().0.clone();
+                p.update(cx, |p, cx| p.grow(cx))
             }
             "leave" => {
                 let p = self.player.as_ref().unwrap().0.clone();
@@ -1710,7 +1780,7 @@ impl Browse {
                     )),
             );
         }
-        let tall = f32::from(window.viewport_size().height);
+        let tall = self.tall(window, cx);
         let hero = v_flex()
             .h(px((tall * 0.44).clamp(230., 460.)))
             .px_6()
@@ -2403,7 +2473,7 @@ impl Browse {
         let started = next
             .as_ref()
             .and_then(|n| n.progress().map(|_| n.position()));
-        let tall = f32::from(window.viewport_size().height);
+        let tall = self.tall(window, cx);
         let poster = |w: f32, cx: &mut Context<Self>| {
             ui::art(&self.pictures, i.picture(Shape::Poster), cx)
                 .w(px(w))
@@ -3098,6 +3168,27 @@ impl Browse {
         Some(h_flex().pb_4().gap_2().flex_wrap().children(pills))
     }
 
+    /// What Esc does in the player.
+    fn what_escape_does(&self, now: Escape, cx: &mut Context<Self>) -> AnyElement {
+        let words = ESCAPES.iter().find(|e| e.0 == now).unwrap().1;
+        let this = cx.entity().downgrade();
+        tool("escape", "chevron-down", words.into(), cx)
+            .dropdown_menu(move |mut m, _, _| {
+                m = m.min_w(px(200.));
+                for (how, words, _) in ESCAPES {
+                    let this = this.clone();
+                    m = m.item(PopupMenuItem::new(words).checked(how == now).on_click(
+                        move |_, _, cx| {
+                            settings::change(cx, |s| s.escape = how);
+                            let _ = this.update(cx, |_, cx| cx.notify());
+                        },
+                    ));
+                }
+                m
+            })
+            .into_any_element()
+    }
+
     /// When subtitles are shown.
     fn when_subtitles(&self, now: Show, cx: &mut Context<Self>) -> AnyElement {
         let words = SHOWS.iter().find(|s| s.0 == now).unwrap().1;
@@ -3245,6 +3336,11 @@ impl Browse {
                 now.play_next,
                 |s, on| s.play_next = on,
                 cx,
+            ))
+            .child(line(
+                "Esc while a film plays".into(),
+                ESCAPES.iter().find(|e| e.0 == now.escape).unwrap().2.into(),
+                self.what_escape_does(now.escape, cx),
             ))
             .child(switch(
                 "skip-intros",
@@ -3641,9 +3737,13 @@ fn plain(s: &str) -> String {
 
 impl Render for Browse {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some((p, _)) = &self.player {
+        if let Some((p, _)) = self.player.as_ref().filter(|p| p.0.read(cx).full()) {
             return div().size_full().child(p.clone());
         }
+        let bar = self.with_bar(cx).then(|| {
+            let p = self.player.as_ref().unwrap().0.clone();
+            p.update(cx, |p, cx| p.bar(window, cx))
+        });
         self.glide(window);
         if self.goto_turn != self.turn {
             self.goto_turn = self.turn;
@@ -3678,11 +3778,12 @@ impl Render for Browse {
             Page::Collections => self.collections(window, cx),
             Page::Shelf(id) => self.shelf(&id, cx),
         };
-        div()
-            .size_full()
+        let page = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .relative()
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::key))
+            .overflow_hidden()
             .children(backdrop)
             .child(
                 v_flex()
@@ -3705,7 +3806,13 @@ impl Render for Browse {
                                 |d, t| d.opacity(t).top(px(12. * (1. - t))),
                             ),
                     ),
-            )
+            );
+        v_flex()
+            .size_full()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key))
+            .child(page)
+            .children(bar)
     }
 }
 

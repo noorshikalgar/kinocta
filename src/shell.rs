@@ -10,6 +10,7 @@ use crate::api::{Client, Error};
 use crate::browse::{Account, Browse};
 use crate::connect::{Connect, Pick, SignedIn};
 use crate::console::{self, Console};
+use crate::player::BAR;
 use crate::session::{Session, Store};
 use crate::settings;
 use crate::theme::{self, size as ts};
@@ -112,6 +113,10 @@ impl Shell {
     }
 
     pub(crate) fn account(&mut self, what: &Account, window: &mut Window, cx: &mut Context<Self>) {
+        if let (Screen::Home(h), false) = (&self.screen, matches!(what, Account::Leave(_))) {
+            // A small player is still on: the server hears where it stopped.
+            h.view.update(cx, |v, cx| v.stop(window, cx));
+        }
         match what {
             Account::SignOut => self.sign_out(window, cx),
             Account::Switch(to) => self.switch(to, window, cx),
@@ -316,12 +321,17 @@ fn connect_screen(
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (screen, strip, bare) = match &self.screen {
-            Screen::Connect { view, .. } => (view.clone().into_any_element(), None, false),
+        let (screen, strip, bare, bar) = match &self.screen {
+            Screen::Connect { view, .. } => (view.clone().into_any_element(), None, false, 0.),
             Screen::Home(home) => (
                 home.view.clone().into_any_element(),
                 self.strip(home, cx),
-                home.view.read(cx).immersive(),
+                home.view.read(cx).immersive(cx),
+                if home.view.read(cx).with_bar(cx) {
+                    BAR
+                } else {
+                    0.
+                },
             ),
         };
         v_flex()
@@ -329,11 +339,20 @@ impl Render for Shell {
             .relative()
             // The player leaves the window open for the video under it.
             .when(!bare, |d| {
-                d.bg(linear_gradient(
-                    180.,
-                    linear_color_stop(theme::canvas_top(), 0.),
-                    linear_color_stop(theme::canvas(), 0.6),
-                ))
+                // Not under the bar: it has the video.
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .bottom(px(bar))
+                        .bg(linear_gradient(
+                            180.,
+                            linear_color_stop(theme::canvas_top(), 0.),
+                            linear_color_stop(theme::canvas(), 0.6),
+                        )),
+                )
             })
             .text_color(theme::text())
             .text_size(px(ts::BODY))
@@ -344,7 +363,7 @@ impl Render for Shell {
             // The player puts it among its own things.
             .when(!bare, |d| {
                 let c = self.console.clone();
-                d.child(console::place(c, 16., window.viewport_size()))
+                d.child(console::place(c, 16. + bar, window.viewport_size()))
             })
     }
 }
