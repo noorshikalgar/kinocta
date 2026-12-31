@@ -354,16 +354,12 @@ impl Player {
         let mut watch = vec![
             cx.observe(&pictures, |_, _, cx| cx.notify()),
             cx.subscribe(&seek, |this, _, e: &SliderEvent, cx| {
-                let (part, how) = match e {
-                    SliderEvent::Change(v) => (v.start(), "absolute-percent+keyframes"),
-                    SliderEvent::Release(v) => (v.start(), "absolute-percent+exact"),
+                let (part, held) = match e {
+                    SliderEvent::Change(v) => (v.start(), true),
+                    SliderEvent::Release(v) => (v.start(), false),
                 };
-                this.dragged = Some(Instant::now());
-                this.position = this.length * part as f64;
-                let held = matches!(e, SliderEvent::Change(_)) || this.on_seek;
-                this.peek_at(held.then_some(part), cx);
-                this.run(&["seek", &format!("{:.4}", part * 100.), how]);
-                cx.notify();
+                this.peek_at((held || this.on_seek).then_some(part), cx);
+                this.seek_to(part, held, cx);
             }),
             cx.subscribe(&volume, |this, _, e: &SliderEvent, _| {
                 if let SliderEvent::Change(v) = e {
@@ -1082,6 +1078,19 @@ impl Player {
     }
 
     /// The mouse is over this part of the film on the seek bar, or it left.
+    /// To a part of the film. While the hand still holds it the nearest whole
+    /// picture is enough: that is fast.
+    fn seek_to(&mut self, part: f32, held: bool, cx: &mut Context<Self>) {
+        let how = match held {
+            true => "absolute-percent+keyframes",
+            false => "absolute-percent+exact",
+        };
+        self.dragged = Some(Instant::now());
+        self.position = self.length * part as f64;
+        self.run(&["seek", &format!("{:.4}", part * 100.), how]);
+        cx.notify();
+    }
+
     fn peek_at(&mut self, part: Option<f32>, cx: &mut Context<Self>) {
         if self.peek != part {
             self.peek = part;
@@ -1487,6 +1496,13 @@ impl Player {
     #[cfg(test)]
     pub fn refused(&mut self, cx: &mut Context<Self>) {
         self.opened(Err(Error::Gone), Ok(vec![]), cx);
+    }
+
+    /// As if a film of this length were playing.
+    #[cfg(test)]
+    pub fn pretend(&mut self, length: f64, cx: &mut Context<Self>) {
+        (self.state, self.length, self.position) = (State::Playing, length, 0.);
+        cx.notify();
     }
 
     #[cfg(test)]
