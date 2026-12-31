@@ -378,6 +378,15 @@ impl Player {
                 return;
             }
         });
+        // Here we draw the pictures of the film ourselves.
+        #[cfg(target_os = "linux")]
+        cx.spawn(async move |this, cx| loop {
+            pane::fresh().await;
+            if this.update(cx, |_, cx| cx.notify()).is_err() {
+                return;
+            }
+        })
+        .detach();
         // One thread, so the server hears things in the order they happened.
         let (reports, heard) = mpsc::channel::<Report>();
         let teller = library.clone();
@@ -544,7 +553,8 @@ impl Player {
                 "Video cannot be played on this computer yet".into(),
                 match cfg!(target_os = "macos") {
                     true => "The video library is missing from the app. Download Kinocta again.",
-                    false => "The video library (libmpv-2.dll) is missing. Put it beside the app and try again.",
+                    false if cfg!(windows) => "The video library (libmpv-2.dll) is missing. Put it beside the app and try again.",
+                    false => "The video library (libmpv.so.2) is missing. Install the package libmpv2 and try again.",
                 }
                 .into(),
             );
@@ -842,6 +852,8 @@ impl Player {
         }
         self.stage.pane.set(None);
         self.engine = None;
+        #[cfg(target_os = "linux")]
+        pane::clear(cx);
         self.forget_sheets(cx);
         pane::pointer(true);
         desk::lights(self.home.0, true);
@@ -1582,21 +1594,27 @@ impl Player {
             )
     }
 
+    /// Keeps a place for the video, and on Linux draws it there.
+    fn video(&self) -> Canvas<()> {
+        let stage = self.stage.clone();
+        #[cfg(target_os = "linux")]
+        let id = self.stage.pane.get();
+        canvas(
+            move |b, w, _| stage.arrange(b, desk::scale(w)),
+            move |_room, _, _window, _| {
+                #[cfg(target_os = "linux")]
+                pane::paint(id, _room, _window);
+            },
+        )
+    }
+
     /// The whole window: takes clicks, and tells the video its size.
     fn stage(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let stage = self.stage.clone();
         div()
             .id("stage")
             .absolute()
             .size_full()
-            .child(
-                canvas(
-                    move |b, w, _| stage.arrange(b, desk::scale(w)),
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .size_full(),
-            )
+            .child(self.video().absolute().size_full())
             .on_click(cx.listener(|this, e: &ClickEvent, w, cx| {
                 if this.panel.is_some() {
                     return this.shut(cx);

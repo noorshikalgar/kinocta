@@ -96,6 +96,8 @@ mod menu {
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    desk::prefer_x11();
     // The uninstaller asks for this when the person wants nothing left.
     if std::env::args().any(|a| a == "--forget-sign-in") {
         return session::Store::open().erase();
@@ -165,6 +167,8 @@ fn main() {
                     ..gpui_kit::component::TitleBar::title_bar_options()
                 }),
                 window_background: BACKGROUND,
+                // So a Linux desktop finds our icon and our name.
+                app_id: Some("kinocta".into()),
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {

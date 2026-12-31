@@ -178,16 +178,11 @@ impl Player {
 
     /// The place for the video. The artwork is on it until there is a picture.
     pub(super) fn screen(&self, cx: &mut Context<Self>) -> Div {
-        let stage = self.stage.clone();
-        let place = canvas(
-            move |b, w, _| stage.arrange(b, desk::scale(w)),
-            |_, _, _, _| {},
-        );
         let c = self.curtain.now();
         let art = self.item().picture(Shape::Backdrop);
         div()
             .overflow_hidden()
-            .child(place.absolute().size_full())
+            .child(self.video().absolute().size_full())
             .when(c > 0., |d| {
                 d.child(
                     ui::art(&self.pictures, art, cx)

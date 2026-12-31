@@ -3,11 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kinocta: a fast Jellyfin app for Windows and Mac</title>
-<meta name="description" content="Kinocta is a fast Jellyfin app for Windows and Mac, written in Rust. Original quality with mpv, subtitles, watchlist and search. Free and open source.">
+<title>Kinocta: a fast Jellyfin app for Windows, Mac and Linux</title>
+<meta name="description" content="Kinocta is a fast Jellyfin app for Windows, Mac and Linux, written in Rust. Original quality with mpv, subtitles, watchlist and search. Free and open source.">
 <meta name="theme-color" content="#15171c">
 <meta property="og:title" content="Kinocta">
-<meta property="og:description" content="A fast Jellyfin app for Windows and Mac, written in Rust. Free and open source.">
+<meta property="og:description" content="A fast Jellyfin app for Windows, Mac and Linux, written in Rust. Free and open source.">
 <meta property="og:image" content="https://noorshikalgar.github.io/kinocta/img/social.png">
 <meta property="og:url" content="https://noorshikalgar.github.io/kinocta/">
 <meta name="twitter:card" content="summary_large_image">
@@ -24,10 +24,10 @@
 
 <main id="main">
 <section class="hero wrap">
-  <h1>A <span class="under">fast</span> Jellyfin app for Windows and Mac.</h1>
+  <h1>A <span class="under">fast</span> Jellyfin app for Windows, Mac and Linux.</h1>
   <div class="say">
     <p>Browse and play films and shows from your Jellyfin server in a native app. Original quality, with no browser.</p>
-    <p class="act"><a class="button" data-get href="https://github.com/noorshikalgar/kinocta/releases/latest">Download Kinocta</a><span data-others>For Windows and Mac. Linux is coming.</span></p>
+    <p class="act"><a class="button" data-get href="https://github.com/noorshikalgar/kinocta/releases/latest">Download Kinocta</a><span data-others>For Windows, Mac and Linux.</span></p>
   </div>
   <div class="stage">
     <img class="shot" src="img/home.webp" width="1440" height="900" alt="The Home page of Kinocta: a film to resume at the top, then rows for Continue and Next episodes.">
@@ -91,7 +91,7 @@
       <div><h3>Library</h3><ul><li>Films and shows</li><li>Search, sorting and genres</li><li>Collections</li><li>Watchlist for films, shows, seasons and episodes</li><li>Watched marks</li><li>Cast, and everything an actor is in</li></ul></div>
       <div><h3>Picture</h3><ul><li>Original quality, up to 4K</li><li>HDR10, HLG and Dolby Vision (HDR output on Windows)</li><li>Lower quality when you need it</li><li>Details of the file and the playback</li></ul></div>
       <div><h3>Sound and subtitles</h3><ul><li>All audio tracks in the file</li><li>Subtitles in the file or beside it</li><li>Subtitle size and timing</li><li>Your languages, in the order you like</li><li>Other languages for one show or film</li></ul></div>
-      <div><h3>Account and privacy</h3><ul><li>Quick Connect or password</li><li>Finds servers on your network</li><li>Several servers and people</li><li>Sign-ins kept in Windows Credential Manager or the Mac Keychain</li><li>No tracking and no ads</li></ul></div>
+      <div><h3>Account and privacy</h3><ul><li>Quick Connect or password</li><li>Finds servers on your network</li><li>Several servers and people</li><li>Sign-ins kept in the password store of your system</li><li>No tracking and no ads</li></ul></div>
     </div>
     <h3 class="keys-h">Keyboard</h3>
     <dl class="keys">
@@ -120,16 +120,16 @@
   <div class="cols">
     <div>
       <ol>
-        <li>Windows: download the setup file and open it. No administrator needed.<br>Mac: download the disk image, open it, and drag Kinocta to Applications.</li>
+        <li>Windows: download the setup file and open it. No administrator needed.<br>Mac: download the disk image, open it, and drag Kinocta to Applications.<br>Linux: download the .deb package and open it.</li>
         <li>Choose your server from the list, or type its address.</li>
         <li>Sign in with Quick Connect, or with your name and password.</li>
       </ol>
-      <p class="act"><a class="button" data-get href="https://github.com/noorshikalgar/kinocta/releases/latest">Download Kinocta</a><span data-others>For Windows and Mac. Linux is coming.</span></p>
+      <p class="act"><a class="button" data-get href="https://github.com/noorshikalgar/kinocta/releases/latest">Download Kinocta</a><span data-others>For Windows, Mac and Linux.</span></p>
     </div>
     <div>
       <h3>Before you install</h3>
       <ul>
-        <li>You need a Jellyfin server, and 64-bit Windows 10 or 11, or a Mac with Apple silicon and macOS 15 or newer.</li>
+        <li>You need a Jellyfin server, and 64-bit Windows 10 or 11, a Mac with Apple silicon and macOS 15 or newer, or a 64-bit PC with Ubuntu 24.04, Debian 13 or newer.</li>
         <li>The setup file is not signed, so Windows may show a warning.</li>
         <li>The Mac app is not signed by an Apple developer. Open it once, then choose Open Anyway in System Settings, Privacy &amp; Security.</li>
       </ul>
@@ -147,15 +147,15 @@
 // One big button, for the system of this computer. The others are links beside it.
 (() => {
   const url = "https://github.com/noorshikalgar/kinocta/releases/latest";
-  const ready = ["Windows", "Mac"], coming = ["Linux"];
+  const ready = ["Windows", "Mac", "Linux"];
   const says = navigator.userAgentData?.platform || navigator.userAgent;
   // An iPad says it is a Mac, and Android says it is Linux.
   const phone = /iPhone|iPad|Android|Mobile/i.test(navigator.userAgent) || (/Mac/.test(says) && navigator.maxTouchPoints > 1);
   const mine = phone ? null : /Win/i.test(says) ? "Windows" : /Mac/i.test(says) ? "Mac" : /Linux|X11/i.test(says) ? "Linux" : null;
   if (!ready.includes(mine)) return;
   for (const a of document.querySelectorAll("[data-get]")) a.textContent = `Download for ${mine}`;
-  const links = ready.filter(o => o !== mine).map(o => `<a href="${url}">${o}</a>`).join(", ");
-  for (const p of document.querySelectorAll("[data-others]")) p.innerHTML = `Also for ${links}. ${coming.join(", ")} is coming.`;
+  const links = ready.filter(o => o !== mine).map(o => `<a href="${url}">${o}</a>`).join(" and ");
+  for (const p of document.querySelectorAll("[data-others]")) p.innerHTML = `Also for ${links}.`;
 })();
 </script>
 </body>

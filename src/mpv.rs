@@ -75,7 +75,7 @@ pub type Rect = (i32, i32, i32, i32);
 type Handle = *mut c_void;
 
 struct Calls {
-    #[cfg(target_os = "macos")]
+    #[cfg(not(windows))]
     library: &'static libloading::Library,
     create: unsafe extern "C" fn() -> Handle,
     initialize: unsafe extern "C" fn(Handle) -> c_int,
@@ -93,9 +93,12 @@ const FLAG: c_int = 3;
 const DOUBLE: c_int = 5;
 
 fn places() -> Vec<PathBuf> {
-    let name = match cfg!(target_os = "macos") {
-        true => "libmpv.2.dylib",
-        false => "libmpv-2.dll",
+    let name = if cfg!(windows) {
+        "libmpv-2.dll"
+    } else if cfg!(target_os = "macos") {
+        "libmpv.2.dylib"
+    } else {
+        "libmpv.so.2"
     };
     let mut l: Vec<PathBuf> = vec![];
     l.extend(std::env::var_os("KINOCTA_MPV").map(PathBuf::from));
@@ -119,6 +122,9 @@ fn places() -> Vec<PathBuf> {
         l.push(PathBuf::from("/opt/homebrew/lib").join(name));
     }
     l.retain(|p| p.is_file());
+    // The system knows where its own is.
+    #[cfg(target_os = "linux")]
+    l.push(PathBuf::from(name));
     l
 }
 
@@ -132,7 +138,7 @@ fn calls() -> Option<&'static Calls> {
             places().iter().find_map(|p| unsafe {
                 let lib = Box::leak(Box::new(libloading::Library::new(p).ok()?));
                 Some(Calls {
-                    #[cfg(target_os = "macos")]
+                    #[cfg(not(windows))]
                     library: lib,
                     create: *lib.get(b"mpv_create\0").ok()?,
                     initialize: *lib.get(b"mpv_initialize\0").ok()?,
@@ -166,10 +172,20 @@ impl Mpv {
             return None;
         }
         let this = Self { c, h, pane };
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
         for (k, v) in [
             ("wid", this.pane.id().to_string().as_str()),
             ("vo", "gpu-next,gpu"),
+        ] {
+            this.option(k, v);
+        }
+        #[cfg(target_os = "linux")]
+        for (k, v) in [
+            // It paints for us, and we show normal colours.
+            ("vo", "libmpv"),
+            ("target-prim", "bt.709"),
+            ("target-trc", "srgb"),
+            ("input-media-keys", "no"),
         ] {
             this.option(k, v);
         }
@@ -185,7 +201,14 @@ impl Mpv {
             this.option(k, v);
         }
         for (k, v) in [
-            ("hwdec", "auto-safe"),
+            (
+                "hwdec",
+                if cfg!(target_os = "linux") {
+                    "auto-copy-safe"
+                } else {
+                    "auto-safe"
+                },
+            ),
             // HDR goes out as HDR only when Windows shows HDR. Always sending
             // it makes the colours pale on a normal desktop.
             ("target-colorspace-hint", "auto"),
@@ -208,7 +231,7 @@ impl Mpv {
         if unsafe { (c.initialize)(h) } < 0 {
             return None;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(not(windows))]
         if !this.pane.connect(c.library, h) {
             return None;
         }
@@ -484,7 +507,7 @@ impl Drop for Mpv {
         // Stopping can take a moment and needs our window to keep answering.
         let (h, destroy, pane) = (self.h as usize, self.c.destroy, self.pane.id());
         std::thread::spawn(move || {
-            #[cfg(target_os = "macos")]
+            #[cfg(not(windows))]
             pane::disconnect(pane);
             unsafe { destroy(h as Handle) };
             pane::close(pane);
@@ -600,31 +623,6 @@ pub mod pane {
 #[path = "mpv/mac.rs"]
 pub mod pane;
 
-#[cfg(not(any(windows, target_os = "macos")))]
-pub mod pane {
-    pub struct Pane;
-
-    impl Pane {
-        pub fn new(_: &gpui_kit::Window) -> Option<Self> {
-            None
-        }
-
-        pub fn id(&self) -> isize {
-            0
-        }
-
-        pub fn show(&self, _: bool) {}
-    }
-
-    pub fn arrange(_: isize, _: super::Rect) {}
-
-    pub fn of(_: &gpui_kit::Window) -> isize {
-        0
-    }
-
-    pub fn adopt(_: isize, _: isize) {}
-
-    pub fn pointer(_: bool) {}
-
-    pub fn close(_: isize) {}
-}
+#[cfg(target_os = "linux")]
+#[path = "mpv/linux.rs"]
+pub mod pane;
