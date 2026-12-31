@@ -36,7 +36,7 @@ Kinocta plays films and shows from your own [Jellyfin](https://jellyfin.org) ser
 - **Lower quality when you need it.** 1080p, 720p or 480p for a slow connection, made by your server while you watch.
 - **Pictures on the seek bar**, if your server has made them.
 - **Media keys.** Play, pause, next and previous on your keyboard, also when Kinocta is in the background.
-- **Subtitles and audio.** Change track, subtitle size and timing while you watch. The choice is remembered for each show and film.
+- **Subtitles and audio.** Change track, subtitle size and timing while you watch. All lines stay at the bottom, or go where the file puts them. The choice is remembered for each show and film.
 - **Next episode.** A card at the credits, skip recap and intro, and the episode list inside the player, grouped by season.
 - **Keep watching while you look around.** `Esc` puts the film in a small bar, or in a small window that stays in front. Drag the window anywhere, change its size, shrink it to a bar, or push it off the side of the screen.
 - **Your pace.** Speed from 0.75× to 2×, a sleep timer, and chapters on the seek bar.

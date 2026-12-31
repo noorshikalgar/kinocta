@@ -47,6 +47,8 @@ pub struct Settings {
     pub quality: usize,
     /// In percent.
     pub subtitle_size: i32,
+    /// All of them at the bottom and in one look, whatever the file says.
+    pub subtitles_low: bool,
     pub languages: Languages,
     pub play_next: bool,
     pub escape: Escape,
@@ -63,6 +65,7 @@ impl Default for Settings {
         Self {
             quality: 0,
             subtitle_size: 100,
+            subtitles_low: true,
             languages: Languages::default(),
             play_next: true,
             escape: Escape::default(),

@@ -3392,6 +3392,14 @@ impl Browse {
                 size.into_any_element(),
             ))
             .child(sample)
+            .child(switch(
+                "subtitles-low",
+                "Always at the bottom",
+                "Some files put lines in the middle or at the top, in their own colours. Off: as the file wants.",
+                now.subtitles_low,
+                |s, on| s.subtitles_low = on,
+                cx,
+            ))
             .child(part("Account"))
             .child(line(
                 s.user.name.clone().into(),

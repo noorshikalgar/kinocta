@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex, Disableable, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -217,6 +218,8 @@ pub struct Player {
     slept: bool,
     minutes: Option<u64>,
     subtitle_size: i32,
+    /// What the engine was told about their place.
+    low: Option<bool>,
     /// A choice the server has not heard of yet, and for what it is.
     unkept: Option<(String, Choice)>,
     keeping: Task<()>,
@@ -431,6 +434,7 @@ impl Player {
             slept: false,
             minutes: None,
             subtitle_size: settings::get(cx).subtitle_size,
+            low: None,
             unkept: None,
             keeping: Task::ready(()),
             facts: vec![],
@@ -852,6 +856,15 @@ impl Player {
         self.media(cx);
         self.write_down();
         let settings = settings::get(cx);
+        if self.engine.is_some() && self.low != Some(settings.subtitles_low) {
+            self.low = Some(settings.subtitles_low);
+            // "strip": without the places, colours and drawings of the file.
+            let how = match settings.subtitles_low {
+                true => "strip",
+                false => "scale",
+            };
+            self.set("sub-ass-override", how);
+        }
         let events = self.engine.as_ref().map_or(vec![], Mpv::events);
         // With nothing on the picture there is nothing to draw again.
         let quiet = |e: &Event| matches!(e, Event::Number("time-pos", _));
@@ -1633,6 +1646,7 @@ impl Player {
                             .on_click(cx.listener(|this, _, w, cx| {
                                 if this.engine.is_none() {
                                     this.engine = Mpv::new(w);
+                                    this.low = None;
                                 }
                                 let at = this.position;
                                 this.open(at, cx);
@@ -2274,6 +2288,23 @@ impl Player {
                 (0, 1),
                 cx,
             ))
+            .child(
+                h_flex()
+                    .h(px(44.))
+                    .pl_4()
+                    .pr_4()
+                    .child(div().flex_1().child("Always at the bottom"))
+                    .child(
+                        Switch::new("low")
+                            .checked(settings::get(cx).subtitles_low)
+                            .cursor_pointer()
+                            .accessibility_label("Always at the bottom")
+                            .on_change(cx.listener(|_, on: &bool, _, cx| {
+                                settings::change(cx, |s| s.subtitles_low = *on);
+                                cx.notify();
+                            })),
+                    ),
+            )
             .child(
                 div()
                     .px_4()
