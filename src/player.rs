@@ -11,6 +11,8 @@ use gpui_kit::component::{h_flex, v_flex, Disableable, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
+use episodes::Episodes;
+
 use crate::api::{Error, Result};
 use crate::console;
 use crate::debug::{self, Check, Got};
@@ -29,6 +31,7 @@ use crate::theme::{self, size as ts};
 use crate::ui;
 
 mod corner;
+mod episodes;
 mod small;
 
 pub use corner::NARROW;
@@ -257,7 +260,7 @@ pub struct Player {
     shape: Option<f32>,
     /// The second the small player shows.
     second: i64,
-    list: UniformListScrollHandle,
+    episodes: Episodes,
     choices: ScrollHandle,
     focus: FocusHandle,
     opening: Task<()>,
@@ -464,7 +467,7 @@ impl Player {
             home: (pane::of(window), window.window_handle()),
             shape: None,
             second: 0,
-            list: UniformListScrollHandle::new(),
+            episodes: Episodes::default(),
             choices: ScrollHandle::new(),
             focus,
             opening: Task::ready(()),
@@ -498,6 +501,9 @@ impl Player {
     pub fn set_queue(&mut self, queue: Arc<Vec<Item>>, cx: &mut Context<Self>) {
         if let Some(at) = queue.iter().position(|e| e.id == self.item().id) {
             (self.queue, self.at) = (queue, at);
+            if self.panel == Some(Panel::Episodes) {
+                self.find_episode();
+            }
             cx.notify();
         }
     }
@@ -517,6 +523,10 @@ impl Player {
         self.position = start;
         self.length = self.item().seconds();
         (self.answer, self.told) = (None, false);
+        // The next episode can be in the next season.
+        if self.panel == Some(Panel::Episodes) && self.episodes.open != Some(self.item().season) {
+            self.find_episode();
+        }
         self.marks = Ok(vec![]);
         self.chapters.clear();
         self.skippable = None;
@@ -1374,7 +1384,7 @@ impl Player {
         self.pop.go(1., QUICK);
         self.wake();
         match panel {
-            Panel::Episodes => self.list.scroll_to_item(self.at, ScrollStrategy::Center),
+            Panel::Episodes => self.find_episode(),
             Panel::Audio | Panel::Subtitles => self.tracks = self.read_tracks(),
             Panel::Quality | Panel::Pace => {}
             Panel::Info => {
@@ -2035,7 +2045,9 @@ impl Player {
                     ),
             );
         Some(match self.drawn {
-            Panel::Episodes => card.h(px(room.clamp(160., 560.))).child(self.episodes(cx)),
+            Panel::Episodes => card
+                .h(px(room.clamp(160., 560.)))
+                .child(self.episode_list(cx)),
             Panel::Audio => card.child(self.choices(true, cx)),
             Panel::Subtitles => card
                 .child(self.choices(false, cx))
@@ -2046,80 +2058,6 @@ impl Player {
             Panel::Pace => card.child(self.pace(cx)),
             Panel::Info => card.child(self.info(cx)),
         })
-    }
-
-    fn episodes(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let list = uniform_list(
-            "queue",
-            self.queue.len(),
-            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                range
-                    .map(|i| {
-                        let e = this.queue[i].clone();
-                        let on = i == this.at;
-                        let still = ui::art(&this.pictures, e.picture(Shape::Still), cx);
-                        h_flex()
-                            .id(i)
-                            .w(px(384.))
-                            .h(px(76.))
-                            .mx_2()
-                            .px_2()
-                            .gap_3()
-                            .rounded(px(8.))
-                            .cursor_pointer()
-                            .when(on, |d| d.bg(theme::glass()))
-                            .hover(|s| s.bg(theme::glass_hover()))
-                            .child(
-                                still
-                                    .w(px(107.))
-                                    .h(px(60.))
-                                    .rounded(px(8.))
-                                    .flex_shrink_0()
-                                    .when_some(e.progress(), |d, p| d.child(ui::progress(p))),
-                            )
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(e.name.clone()),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .text_size(px(ts::SMALL))
-                                            .text_color(theme::text_2())
-                                            .child(e.code())
-                                            .when(on, |d| {
-                                                d.child(ui::icon("play").size(px(14.))).child("Now")
-                                            })
-                                            .when(!on && e.user_data.played, |d| {
-                                                d.child(ui::icon("check").size(px(14.)))
-                                                    .child("Watched")
-                                            }),
-                                    ),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if i != this.at {
-                                    this.go(i, cx);
-                                }
-                            }))
-                    })
-                    .collect()
-            }),
-        )
-        .track_scroll(&self.list)
-        .size_full();
-        div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .pb_2()
-            .child(list)
-            .vertical_scrollbar(&self.list)
     }
 
     fn qualities(&self, cx: &mut Context<Self>) -> Div {
