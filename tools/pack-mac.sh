@@ -93,7 +93,12 @@ codesign --verify --deep --strict "$app"
 mkdir "$work/image"
 cp -R "$app" "$work/image/"
 ln -s /Applications "$work/image/Applications"
-hdiutil create -quiet -volname Kinocta -srcfolder "$work/image" -format ULMO -ov "$image"
+# Now and then macOS is still busy with the new files: then once more.
+for try in 1 2 3 4 5; do
+  hdiutil create -volname Kinocta -srcfolder "$work/image" -format ULMO -ov "$image" && break
+  [ "$try" -lt 5 ] || { echo "The disk image could not be made"; exit 1; }
+  sleep $((try * 5))
+done
 echo "macOS $least or newer, $arch"
 du -sh "$app" "$image"
 shasum -a 256 "$image"
