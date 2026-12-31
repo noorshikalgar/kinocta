@@ -131,6 +131,8 @@ mod system;
 #[path = "media/linux.rs"]
 mod system;
 
+pub use system::Keys;
+
 /// The tests leave the keys of this computer alone.
 #[cfg(test)]
 mod system {
@@ -150,5 +152,3 @@ mod system {
         pub fn tell(&mut self, _: Now) {}
     }
 }
-
-pub use system::Keys;

@@ -2,11 +2,13 @@
 
     python tools/notices.py          (tools/pack.ps1 runs it)
     python3 tools/notices.py mac     (tools/pack-mac.sh runs it)
+    python3 tools/notices.py linux   (tools/pack-linux.sh runs it)
 """
 import json, pathlib, platform, subprocess, sys
 
-mac = sys.argv[1:] == ["mac"]
+mac, linux = sys.argv[1:] == ["mac"], sys.argv[1:] == ["linux"]
 target = {"arm64": "aarch64", "x86_64": "x86_64"}.get(platform.machine(), "") + "-apple-darwin" if mac else "x86_64-pc-windows-msvc"
+if linux: target = f"{platform.machine()}-unknown-linux-gnu"
 
 root = pathlib.Path(__file__).parent.parent
 data = json.loads(subprocess.run(["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", target],
@@ -25,6 +27,10 @@ version 3 or later. You may replace libmpv-2.dll with your own build.
 Source: https://github.com/mpv-player/mpv/commit/ec8b33a694 and https://ffmpeg.org
 Licence: https://www.gnu.org/licenses/lgpl-3.0.html (it adds to https://www.gnu.org/licenses/gpl-3.0.html;
 both texts are at the end of this file).
+
+The icons are from Lucide (https://lucide.dev), ISC licence."""
+if linux:
+    engine = """The video engine, mpv (https://mpv.io), is not in this package: it is the one of your system.
 
 The icons are from Lucide (https://lucide.dev), ISC licence."""
 if mac:

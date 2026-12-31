@@ -323,7 +323,9 @@ static SHARED: Mutex<Option<HashMap<isize, Arc<Shared>>>> = Mutex::new(None);
 /// A new picture is there. One message is enough for many.
 static FRESH: LazyLock<(async_channel::Sender<()>, async_channel::Receiver<()>)> =
     LazyLock::new(|| async_channel::bounded(1));
-static HIDDEN: AtomicBool = AtomicBool::new(false);
+/// The window that draws the picture, and where the pointer is hidden.
+static HOST: AtomicIsize = AtomicIsize::new(0);
+static HIDDEN: AtomicIsize = AtomicIsize::new(0);
 
 thread_local! {
     /// The last picture in each window: it must be thrown away by hand.
@@ -476,7 +478,9 @@ pub fn of(window: &Window) -> isize {
 }
 
 /// The window that draws the picture has it: nothing to move.
-pub fn adopt(_: isize, _: isize) {}
+pub fn adopt(_: isize, window: isize) {
+    HOST.store(window, Ordering::Relaxed);
+}
 
 pub fn arrange(id: isize, (_, _, w, h): Rect) {
     if let Some(s) = shared(id) {
@@ -484,9 +488,15 @@ pub fn arrange(id: isize, (_, _, w, h): Rect) {
     }
 }
 
-/// The mouse pointer, hidden while a film fills the screen.
+/// The mouse pointer, hidden over a film that nobody touches.
 pub fn pointer(on: bool) {
-    HIDDEN.store(!on, Ordering::Relaxed);
+    let next = if on { 0 } else { HOST.load(Ordering::Relaxed) };
+    // The system counts these calls, so only on a change.
+    let last = HIDDEN.swap(next, Ordering::Relaxed);
+    if last != next {
+        crate::desk::pointer(last, true);
+        crate::desk::pointer(next, false);
+    }
 }
 
 /// From any thread, and before mpv itself stops.

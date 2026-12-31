@@ -1,0 +1,64 @@
+# Tests and packs Kinocta for Linux.
+# On a pull request: keeps the package with the run, to try it.
+# On a published release, or by hand with a tag: puts it on that release.
+name: linux
+on:
+  pull_request:
+    paths: ['src/**', 'assets/**', 'Cargo.*', 'build.rs', 'vendor/**', 'rust-toolchain.toml', 'tools/pack-linux.sh', 'tools/notices.py', '.github/workflows/linux.yml']
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release to add the package to, like v0.5.0. Empty: only build.'
+        default: ''
+permissions:
+  contents: read
+concurrency:
+  group: linux-${{ github.ref }}-${{ inputs.tag }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  build:
+    # The package needs the Ubuntu it is packed on, or newer.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: linux-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang cmake pkg-config libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libdbus-1-dev libmpv2 librsvg2-bin
+      - run: cargo test --locked
+      - run: tools/pack-linux.sh
+      # With everything it asks for, on a computer without our build tools.
+      - run: docker run --rm -v "$PWD/dist:/dist:ro" ubuntu:24.04 sh -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends /dist/*.deb >/dev/null && ! ldd /usr/bin/kinocta | grep "not found"'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Kinocta-Linux
+          path: dist/*.deb
+          if-no-files-found: error
+  publish:
+    needs: build
+    if: github.event_name == 'release' || inputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Kinocta-Linux
+      - name: Put it on the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          version="${TAG#v}"
+          ls kinocta_"$version"_*.deb || { echo "The package is not for $TAG"; ls; exit 1; }
+          sha256sum ./*.deb
+          gh release upload "$TAG" ./*.deb --clobber

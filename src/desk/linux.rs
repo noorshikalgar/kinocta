@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::ConnectionExt as _;
+use x11rb::protocol::xfixes::ConnectionExt as _;
 use x11rb::protocol::xproto::{
     AtomEnum, ConfigureWindowAux, ConnectionExt as _, KeyButMask, StackMode, Window,
 };
@@ -16,6 +17,8 @@ use super::{Room, Spot};
 static DESKTOP: LazyLock<Option<(RustConnection, Window)>> = LazyLock::new(|| {
     let (c, n) = x11rb::connect(None).ok()?;
     let root = c.setup().roots.get(n)?.root;
+    // It answers nothing else before this question.
+    let _ = c.xfixes_query_version(5, 0).ok()?.reply();
     Some((c, root))
 });
 
@@ -160,6 +163,17 @@ pub fn put(window: isize, s: Spot) {
         .width(s.w.round().max(1.) as u32)
         .height(s.h.round().max(1.) as u32);
     change(window, how);
+}
+
+/// The mouse pointer, only over this window.
+pub fn pointer(window: isize, on: bool) {
+    if let (Some((c, _)), true) = (DESKTOP.as_ref(), window != 0) {
+        let _ = match on {
+            true => c.xfixes_show_cursor(window as Window),
+            false => c.xfixes_hide_cursor(window as Window),
+        };
+        let _ = c.flush();
+    }
 }
 
 /// About one picture on a fast screen.

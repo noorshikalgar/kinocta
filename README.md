@@ -5,7 +5,7 @@
 <h1 align="center">Kinocta</h1>
 
 <p align="center">
-  A fast Jellyfin app for Windows and Mac, written in Rust.
+  A fast Jellyfin app for Windows, Mac and Linux, written in Rust.
 </p>
 
 <p align="center">
@@ -18,7 +18,7 @@
 
 ![The Home page](site/img/home.webp)
 
-Kinocta plays films and shows from your own [Jellyfin](https://jellyfin.org) server in a native app for Windows and macOS.
+Kinocta plays films and shows from your own [Jellyfin](https://jellyfin.org) server in a native app for Windows, macOS and Linux.
 
 ## Why Rust
 
@@ -29,7 +29,7 @@ Kinocta plays films and shows from your own [Jellyfin](https://jellyfin.org) ser
 ## Features
 
 - **Original quality.** The mpv engine plays your files as they are, with video decoding on the graphics card.
-- **HDR.** HDR10, HLG and Dolby Vision films. They are shown in HDR when it is on in Windows, and in normal colours when it is not. On a Mac they are always shown in normal colours.
+- **HDR.** HDR10, HLG and Dolby Vision films. They are shown in HDR when it is on in Windows, and in normal colours when it is not. On a Mac and on Linux they are always shown in normal colours.
 - **Playback details.** What is playing, what the server converts and why, and the original file. One button copies it all.
 - **Debug console.** `F12` shows what your server gives for a film or episode, and what goes wrong. Switch it on in Settings.
 - **Several servers and people.** Everybody stays signed in. Switch at the top of the window.
@@ -74,6 +74,14 @@ You need 64-bit Windows 10 or 11.
 
 You need a Mac with Apple silicon (M1 or newer) and macOS 15 or newer. After an update macOS can ask again for your password, to let the new version read your sign-in from the Keychain.
 
+### Linux
+
+1. Download `kinocta_…_amd64.deb` from the [latest release](https://github.com/noorshikalgar/kinocta/releases/latest).
+2. Open it with your software centre, or install it in a terminal: `sudo apt install ./kinocta_*_amd64.deb`. The video engine (`libmpv2`) comes from your system.
+3. Start Kinocta from your list of programs. Choose your server or type its address, then sign in.
+
+You need a 64-bit PC with Ubuntu 24.04, Debian 13, or something newer made from them, and a graphics card with Vulkan. On a Wayland desktop Kinocta runs through XWayland, so that the small window can stay in front. Your sign-in is kept in the password store of the desktop, like GNOME Keyring or KWallet. Without one you sign in at every start.
+
 ## Keys in the player
 
 | Key | |
@@ -97,15 +105,15 @@ On the other pages: `Ctrl+K` search, `Alt+←` back, `F5` refresh. On a Mac: `Cm
 ## Privacy
 
 - No tracking and no ads. Kinocta talks to your own server.
-- Kept on the computer: your sign-ins and your settings. The keys to your accounts are in Windows Credential Manager, or in the Keychain on a Mac.
+- Kept on the computer: your sign-ins and your settings. The keys to your accounts are in Windows Credential Manager, in the Keychain on a Mac, or in the password store of a Linux desktop.
 - Kept on your server: your place, watchlist and language choices.
 - Updates: Kinocta asks GitHub for the newest version only when you press the button, or at every start if you switch that on.
 
 ## Not there yet
 
 - No music, photos or live TV.
-- No Linux version.
-- No HDR output and no Intel version on the Mac.
+- No HDR output on the Mac and on Linux.
+- No version for Intel Macs, and none for Linux on ARM.
 
 ## Build it yourself
 
@@ -114,6 +122,12 @@ You need [Rust](https://rustup.rs) (the right version is picked for you).
 **Windows:** also the Visual Studio C++ build tools, and a recent `libmpv-2.dll` for 64-bit Windows (see [mpv.io](https://mpv.io/installation/)) in the `vendor` folder.
 
 **Mac:** also Xcode, for its compilers, and the video engine from [Homebrew](https://brew.sh): `brew install mpv`.
+
+**Linux:** also these packages of Ubuntu or Debian:
+
+```bash
+sudo apt install build-essential clang cmake pkg-config libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libdbus-1-dev libmpv2
+```
 
 ```powershell
 cargo run --release
@@ -138,7 +152,13 @@ brew install mpv dylibbundler librsvg
 tools/pack-mac.sh
 ```
 
-GitHub makes the Mac version too: the workflow `mac` tests and packs it for every pull request, and adds it to every release.
+To make the Linux package, with `dpkg-dev`, `librsvg2-bin` and Python installed:
+
+```bash
+tools/pack-linux.sh
+```
+
+GitHub makes the Mac and Linux versions too: the workflows `mac` and `linux` test and pack them for every pull request, and add them to every release.
 
 <details>
 <summary>How the pictures were made</summary>
@@ -156,7 +176,7 @@ Then type `127.0.0.1:8098` as the server in Kinocta. Playing needs a video named
 
 ## Thanks to
 
-[Jellyfin](https://jellyfin.org), [mpv](https://mpv.io) (the video engine, used under the LGPL on Windows and the GPL on the Mac), [GPUI](https://www.gpui.rs) from Zed, and [Lucide](https://lucide.dev) for the icons.
+[Jellyfin](https://jellyfin.org), [mpv](https://mpv.io) (the video engine, used under the LGPL on Windows and the GPL on the Mac; on Linux it is the one of your system), [GPUI](https://www.gpui.rs) from Zed, and [Lucide](https://lucide.dev) for the icons.
 
 Kinocta is not made by or connected to the Jellyfin project.
 
