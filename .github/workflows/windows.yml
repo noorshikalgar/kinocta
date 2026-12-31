@@ -22,6 +22,8 @@ defaults:
     shell: pwsh
 jobs:
   build:
+    # A draft can get its file first, by hand with its tag. Then nothing is built again.
+    if: github.event_name != 'release' || !contains(join(github.event.release.assets.*.name), '.exe')
     runs-on: windows-latest
     timeout-minutes: 60
     steps:

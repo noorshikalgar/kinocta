@@ -1,6 +1,6 @@
 [package]
 name = "kinocta"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "A fast Jellyfin app for Windows and Mac"
 license = "GPL-3.0-only"

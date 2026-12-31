@@ -22,6 +22,8 @@ env:
   HOMEBREW_NO_INSTALL_CLEANUP: '1'
 jobs:
   build:
+    # A draft can get its file first, by hand with its tag. Then nothing is built again.
+    if: github.event_name != 'release' || !contains(join(github.event.release.assets.*.name), '.dmg')
     # The app needs the macOS it is packed on, or newer.
     runs-on: macos-15
     timeout-minutes: 60
