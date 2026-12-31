@@ -1077,7 +1077,6 @@ impl Player {
         }
     }
 
-    /// The mouse is over this part of the film on the seek bar, or it left.
     /// To a part of the film. While the hand still holds it the nearest whole
     /// picture is enough: that is fast.
     fn seek_to(&mut self, part: f32, held: bool, cx: &mut Context<Self>) {
@@ -1091,6 +1090,7 @@ impl Player {
         cx.notify();
     }
 
+    /// The mouse is over this part of the film on the seek bar, or it left.
     fn peek_at(&mut self, part: Option<f32>, cx: &mut Context<Self>) {
         if self.peek != part {
             self.peek = part;
