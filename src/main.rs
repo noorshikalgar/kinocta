@@ -96,6 +96,8 @@ mod menu {
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    desk::prefer_x11();
     // The uninstaller asks for this when the person wants nothing left.
     if std::env::args().any(|a| a == "--forget-sign-in") {
         return session::Store::open().erase();

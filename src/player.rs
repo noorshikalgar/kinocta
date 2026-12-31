@@ -553,7 +553,8 @@ impl Player {
                 "Video cannot be played on this computer yet".into(),
                 match cfg!(target_os = "macos") {
                     true => "The video library is missing from the app. Download Kinocta again.",
-                    false => "The video library (libmpv-2.dll) is missing. Put it beside the app and try again.",
+                    false if cfg!(windows) => "The video library (libmpv-2.dll) is missing. Put it beside the app and try again.",
+                    false => "The video library (libmpv.so.2) is missing. Install the package libmpv2 and try again.",
                 }
                 .into(),
             );

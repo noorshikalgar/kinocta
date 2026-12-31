@@ -107,6 +107,8 @@ struct Gl {
 }
 
 impl Gl {
+    // What each function takes stands in `Gl`.
+    #[allow(clippy::missing_transmute_annotations)]
     fn new() -> Option<Self> {
         type Ptr = *mut c_void;
         static EGL: LazyLock<Option<libloading::Library>> =

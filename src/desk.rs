@@ -221,7 +221,7 @@ impl Trail {
 }
 
 /// For trying it without taking somebody's mouse: a file with "x y down".
-#[cfg(all(debug_assertions, any(windows, target_os = "macos")))]
+#[cfg(debug_assertions)]
 fn pretended() -> Option<((f32, f32), bool)> {
     use std::sync::{LazyLock, Mutex};
     static FILE: LazyLock<Option<String>> = LazyLock::new(|| std::env::var("KINOCTA_HAND").ok());
@@ -364,43 +364,9 @@ mod system {
 #[path = "desk/mac.rs"]
 mod system;
 
-#[cfg(not(any(windows, target_os = "macos")))]
-mod system {
-    use super::{Room, Spot};
-
-    pub fn scale(window: &gpui_kit::Window) -> f32 {
-        window.scale_factor()
-    }
-
-    pub fn ground(_: isize) {}
-
-    pub fn lights(_: isize, _: bool) {}
-
-    pub fn hand() -> ((f32, f32), bool) {
-        ((0., 0.), false)
-    }
-
-    pub fn room(_: &Spot, scale: f32) -> Room {
-        Room {
-            scale,
-            ..Default::default()
-        }
-    }
-
-    pub fn place_of(_: isize) -> Spot {
-        Spot::default()
-    }
-
-    pub fn put(_: isize, _: Spot) {}
-
-    pub fn wait_for_screen() {
-        std::thread::sleep(std::time::Duration::from_millis(8));
-    }
-
-    pub fn show(_: isize) {}
-
-    pub fn undress(_: isize) {}
-}
+#[cfg(target_os = "linux")]
+#[path = "desk/linux.rs"]
+mod system;
 
 pub use system::*;
 
