@@ -111,7 +111,7 @@ On the other pages: `Ctrl+K` search, `Alt+←` back, `F5` refresh. On a Mac: `Cm
 
 You need [Rust](https://rustup.rs) (the right version is picked for you).
 
-**Windows:** also the Visual Studio C++ build tools, and a recent `libmpv-2.dll` for 64-bit Windows (see [mpv.io](https://mpv.io/installation/)) in the `vendor` folder.
+**Windows:** also the Visual Studio C++ build tools, and a recent `libmpv-2.dll` for 64-bit Windows (see [mpv.io](https://mpv.io/installation/)) in the `vendor` folder. `pwsh tools/fetch.ps1` fetches the one we use.
 
 **Mac:** also Xcode, for its compilers, and the video engine from [Homebrew](https://brew.sh): `brew install mpv`.
 
@@ -125,7 +125,7 @@ To run the tests:
 cargo test
 ```
 
-To make the setup file, with Python and [NSIS](https://nsis.sourceforge.io) installed:
+To make the setup file, with Python and [NSIS](https://nsis.sourceforge.io) installed (`tools/fetch.ps1` fetches NSIS too):
 
 ```powershell
 pwsh tools/pack.ps1
@@ -138,7 +138,7 @@ brew install mpv dylibbundler librsvg
 tools/pack-mac.sh
 ```
 
-GitHub makes the Mac version too: the workflow `mac` tests and packs it for every pull request, and adds it to every release.
+GitHub makes both too: the workflows `windows` and `mac` test and pack them for every pull request, and add them to every release.
 
 <details>
 <summary>How the pictures were made</summary>
