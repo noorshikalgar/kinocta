@@ -1,11 +1,15 @@
 """Writes dist/THIRD-PARTY.txt: the licences of everything inside the app.
 
     python tools/notices.py          (tools/pack.ps1 runs it)
+    python3 tools/notices.py mac     (tools/pack-mac.sh runs it)
 """
-import json, pathlib, subprocess
+import json, pathlib, platform, subprocess, sys
+
+mac = sys.argv[1:] == ["mac"]
+target = {"arm64": "aarch64", "x86_64": "x86_64"}.get(platform.machine(), "") + "-apple-darwin" if mac else "x86_64-pc-windows-msvc"
 
 root = pathlib.Path(__file__).parent.parent
-data = json.loads(subprocess.run(["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", "x86_64-pc-windows-msvc"],
+data = json.loads(subprocess.run(["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", target],
                                  cwd=root, capture_output=True, check=True, encoding="utf8").stdout)
 texts, rows = {}, []
 for p in sorted(data["packages"], key=lambda p: p["name"]):
@@ -21,6 +25,27 @@ version 3 or later. You may replace libmpv-2.dll with your own build.
 Source: https://github.com/mpv-player/mpv/commit/ec8b33a694 and https://ffmpeg.org
 Licence: https://www.gnu.org/licenses/lgpl-3.0.html (it adds to https://www.gnu.org/licenses/gpl-3.0.html;
 both texts are at the end of this file).
+
+The icons are from Lucide (https://lucide.dev), ISC licence."""
+if mac:
+    # Everything in the app comes from Homebrew: what the libraries belong to.
+    brew = lambda *a: subprocess.run(["brew", *a], capture_output=True, check=True, encoding="utf8").stdout
+    cellar, inside = pathlib.Path(brew("--cellar").strip()), {f.name for f in (root / "dist/Kinocta.app/Contents/Frameworks").glob("*.dylib")}
+    used = ["mpv", *sorted(set(brew("deps", "mpv").split()))]
+    used = [n for n in used if inside & {f.name for f in (cellar / n).glob("*/lib/**/*.dylib")}]
+    parts = []
+    for f in json.loads(brew("info", "--json=v2", "--formula", *used))["formulae"]:
+        version = f["installed"][-1]["version"]
+        parts.append(f'{f["name"]} {version}: {f["license"]}. {f["urls"]["stable"]["url"]}')
+        for t in sorted((cellar / f["name"] / version).iterdir()):
+            if t.is_file() and t.name.lower().startswith(("license", "licence", "copying", "notice", "copyright")):
+                texts.setdefault(t.read_text(encoding="utf8", errors="replace").strip(), []).append(f'{f["name"]} {version}')
+    engine = """The video engine is mpv with FFmpeg and the libraries they need, in the folder Contents/Frameworks.
+They are the unchanged builds of Homebrew (https://brew.sh). Together they are used under the
+GNU General Public License, version 3. How each one is built: https://github.com/Homebrew/homebrew-core
+Each with its licence and its source:
+
+""" + "\n".join(parts) + """
 
 The icons are from Lucide (https://lucide.dev), ISC licence."""
 line = "\n\n" + "-" * 80 + "\n"

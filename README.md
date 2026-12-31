@@ -5,7 +5,7 @@
 <h1 align="center">Kinocta</h1>
 
 <p align="center">
-  A fast Jellyfin app for Windows, written in Rust.
+  A fast Jellyfin app for Windows and Mac, written in Rust.
 </p>
 
 <p align="center">
@@ -18,18 +18,18 @@
 
 ![The Home page](site/img/home.webp)
 
-Kinocta plays films and shows from your own [Jellyfin](https://jellyfin.org) server in a native Windows app.
+Kinocta plays films and shows from your own [Jellyfin](https://jellyfin.org) server in a native app for Windows and macOS.
 
 ## Why Rust
 
-- **Starts fast.** The window is open about 0.3 seconds after the click.
-- **Native.** A compiled program, with no browser inside. The setup file is 41 MB, video engine included.
+- **Starts fast.** On a Windows desktop PC the window is open about 0.3 seconds after the click.
+- **Native.** A compiled program, with no browser inside. The download is about 40 MB or less, video engine included.
 - **Smooth.** The graphics card draws the interface, and only the rows on screen are drawn, so long lists scroll well.
 
 ## Features
 
 - **Original quality.** The mpv engine plays your files as they are, with video decoding on the graphics card.
-- **HDR.** HDR10, HLG and Dolby Vision films. They are shown in HDR when it is on in Windows, and in normal colours when it is not.
+- **HDR.** HDR10, HLG and Dolby Vision films. They are shown in HDR when it is on in Windows, and in normal colours when it is not. On a Mac they are always shown in normal colours.
 - **Playback details.** What is playing, what the server converts and why, and the original file. One button copies it all.
 - **Debug console.** `F12` shows what your server gives for a film or episode, and what goes wrong. Switch it on in Settings.
 - **Several servers and people.** Everybody stays signed in. Switch at the top of the window.
@@ -57,11 +57,22 @@ Kinocta plays films and shows from your own [Jellyfin](https://jellyfin.org) ser
 
 ## Install
 
+### Windows
+
 1. Download `Kinocta-Setup` from the [latest release](https://github.com/noorshikalgar/kinocta/releases/latest) and open it. It installs for your user only and does not need an administrator.
 2. The setup file is not signed, so Windows may show a warning. Choose **More info**, then **Run anyway**.
 3. Choose your server or type its address, then sign in.
 
 You need 64-bit Windows 10 or 11.
+
+### Mac
+
+1. Download `Kinocta-…-macOS-arm64.dmg` from the [latest release](https://github.com/noorshikalgar/kinocta/releases/latest), open it, and drag Kinocta to **Applications**.
+2. The app is not signed with an Apple developer account, so macOS stops it the first time. Open it once, then go to **System Settings → Privacy & Security** and choose **Open Anyway**.
+3. macOS asks if Kinocta may find devices on your local network. Allow it, or it cannot reach a server in your home.
+4. Choose your server or type its address, then sign in.
+
+You need a Mac with Apple silicon (M1 or newer) and macOS 15 or newer. After an update macOS can ask again for your password, to let the new version read your sign-in from the Keychain.
 
 ## Keys in the player
 
@@ -81,23 +92,28 @@ You need 64-bit Windows 10 or 11.
 | `W` | Small window |
 | `Esc` | Close the panel, leave full screen, then go back to the library |
 
-On the other pages: `Ctrl+K` search, `Alt+←` back, `F5` refresh.
+On the other pages: `Ctrl+K` search, `Alt+←` back, `F5` refresh. On a Mac: `Cmd+K`, `Cmd+[` and `Cmd+R`.
 
 ## Privacy
 
 - No tracking and no ads. Kinocta talks to your own server.
-- Kept on the computer: your sign-ins and your settings. The keys to your accounts are in Windows Credential Manager.
+- Kept on the computer: your sign-ins and your settings. The keys to your accounts are in Windows Credential Manager, or in the Keychain on a Mac.
 - Kept on your server: your place, watchlist and language choices.
 - Updates: Kinocta asks GitHub for the newest version only when you press the button, or at every start if you switch that on.
 
 ## Not there yet
 
 - No music, photos or live TV.
-- Windows only.
+- No Linux version.
+- No HDR output and no Intel version on the Mac.
 
 ## Build it yourself
 
-You need [Rust](https://rustup.rs) (the right version is picked for you), the Visual Studio C++ build tools, and a recent `libmpv-2.dll` for 64-bit Windows (see [mpv.io](https://mpv.io/installation/)) in the `vendor` folder.
+You need [Rust](https://rustup.rs) (the right version is picked for you).
+
+**Windows:** also the Visual Studio C++ build tools, and a recent `libmpv-2.dll` for 64-bit Windows (see [mpv.io](https://mpv.io/installation/)) in the `vendor` folder.
+
+**Mac:** also Xcode, for its compilers, and the video engine from [Homebrew](https://brew.sh): `brew install mpv`.
 
 ```powershell
 cargo run --release
@@ -115,10 +131,19 @@ To make the setup file, with Python and [NSIS](https://nsis.sourceforge.io) inst
 pwsh tools/pack.ps1
 ```
 
+To make the Mac app and its disk image:
+
+```bash
+brew install mpv dylibbundler librsvg
+tools/pack-mac.sh
+```
+
+GitHub makes the Mac version too: the workflow `mac` tests and packs it for every pull request, and adds it to every release.
+
 <details>
 <summary>How the pictures were made</summary>
 
-`tools/demo` draws an invented library and serves it like a Jellyfin server on your own computer. It needs Python with Pillow, and Microsoft Edge.
+`tools/demo` draws an invented library and serves it like a Jellyfin server on your own computer. It needs Python with Pillow, and Microsoft Edge (or Chrome on a Mac).
 
 ```powershell
 python tools/demo/art.py target/demo
@@ -131,7 +156,7 @@ Then type `127.0.0.1:8098` as the server in Kinocta. Playing needs a video named
 
 ## Thanks to
 
-[Jellyfin](https://jellyfin.org), [mpv](https://mpv.io) (the video engine, used under the LGPL), [GPUI](https://www.gpui.rs) from Zed, and [Lucide](https://lucide.dev) for the icons.
+[Jellyfin](https://jellyfin.org), [mpv](https://mpv.io) (the video engine, used under the LGPL on Windows and the GPL on the Mac), [GPUI](https://www.gpui.rs) from Zed, and [Lucide](https://lucide.dev) for the icons.
 
 Kinocta is not made by or connected to the Jellyfin project.
 

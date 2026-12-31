@@ -3,11 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kinocta: a fast Jellyfin app for Windows</title>
-<meta name="description" content="Kinocta is a fast Jellyfin app for Windows, written in Rust. Original quality with mpv, subtitles, watchlist and search. Free and open source.">
+<title>Kinocta: a fast Jellyfin app for Windows and Mac</title>
+<meta name="description" content="Kinocta is a fast Jellyfin app for Windows and Mac, written in Rust. Original quality with mpv, subtitles, watchlist and search. Free and open source.">
 <meta name="theme-color" content="#15171c">
 <meta property="og:title" content="Kinocta">
-<meta property="og:description" content="A fast Jellyfin app for Windows, written in Rust. Free and open source.">
+<meta property="og:description" content="A fast Jellyfin app for Windows and Mac, written in Rust. Free and open source.">
 <meta property="og:image" content="https://noorshikalgar.github.io/kinocta/img/social.png">
 <meta property="og:url" content="https://noorshikalgar.github.io/kinocta/">
 <meta name="twitter:card" content="summary_large_image">
@@ -24,10 +24,10 @@
 
 <main id="main">
 <section class="hero wrap">
-  <h1>A <span class="under">fast</span> Jellyfin app for Windows.</h1>
+  <h1>A <span class="under">fast</span> Jellyfin app for Windows and Mac.</h1>
   <div class="say">
     <p>Browse and play films and shows from your Jellyfin server in a native app. Original quality, with no browser.</p>
-    <p class="act"><a class="button" href="https://github.com/noorshikalgar/kinocta/releases/latest">Download for Windows</a><span>Free and open source</span></p>
+    <p class="act"><a class="button" href="https://github.com/noorshikalgar/kinocta/releases/latest">Download for Windows</a><a class="button" href="https://github.com/noorshikalgar/kinocta/releases/latest">Download for Mac</a><span>Free and open source</span></p>
   </div>
   <div class="stage">
     <img class="shot" src="img/home.webp" width="1440" height="900" alt="The Home page of Kinocta: a film to resume at the top, then rows for Continue and Next episodes.">
@@ -42,7 +42,7 @@
   </div>
   <dl class="figures">
     <div><dt>from click to open window, on a Windows 11 desktop PC</dt><dd>0.3 s</dd></div>
-    <div><dt>to download, with the video engine inside</dt><dd>41 MB</dd></div>
+    <div><dt>to download on Windows, with the video engine inside</dt><dd>41 MB</dd></div>
   </dl>
 </section>
 
@@ -89,9 +89,9 @@
     <div class="all">
       <div><h3>Watching</h3><ul><li>Continue where you stopped</li><li>Next episode card</li><li>Skip recap and intro</li><li>Chapters on the seek bar</li><li>Speed from 0.75× to 2×, and a sleep timer</li><li>Episode list inside the player</li><li>Small window in front of other programs</li><li>Pictures on the seek bar, if your server has them</li><li>Media keys on your keyboard</li></ul></div>
       <div><h3>Library</h3><ul><li>Films and shows</li><li>Search, sorting and genres</li><li>Collections</li><li>Watchlist for films, shows, seasons and episodes</li><li>Watched marks</li><li>Cast, and everything an actor is in</li></ul></div>
-      <div><h3>Picture</h3><ul><li>Original quality, up to 4K</li><li>HDR10, HLG and Dolby Vision</li><li>Lower quality when you need it</li><li>Details of the file and the playback</li></ul></div>
+      <div><h3>Picture</h3><ul><li>Original quality, up to 4K</li><li>HDR10, HLG and Dolby Vision (HDR output on Windows)</li><li>Lower quality when you need it</li><li>Details of the file and the playback</li></ul></div>
       <div><h3>Sound and subtitles</h3><ul><li>All audio tracks in the file</li><li>Subtitles in the file or beside it</li><li>Subtitle size and timing</li><li>Your languages, in the order you like</li><li>Other languages for one show or film</li></ul></div>
-      <div><h3>Account and privacy</h3><ul><li>Quick Connect or password</li><li>Finds servers on your network</li><li>Several servers and people</li><li>Sign-ins kept in Windows Credential Manager</li><li>No tracking and no ads</li></ul></div>
+      <div><h3>Account and privacy</h3><ul><li>Quick Connect or password</li><li>Finds servers on your network</li><li>Several servers and people</li><li>Sign-ins kept in Windows Credential Manager or the Mac Keychain</li><li>No tracking and no ads</li></ul></div>
     </div>
     <h3 class="keys-h">Keyboard</h3>
     <dl class="keys">
@@ -109,7 +109,7 @@
       <div><dt><kbd>S</kbd></dt><dd>Skip recap or intro</dd></div>
       <div><dt><kbd>T</kbd></dt><dd>Speed and sleep timer</dd></div>
       <div><dt><kbd>PgUp</kbd> <kbd>PgDn</kbd></dt><dd>Chapter back, chapter on</dd></div>
-      <div><dt><kbd>Ctrl</kbd> <kbd>K</kbd></dt><dd>Search</dd></div>
+      <div><dt><kbd>Ctrl</kbd> <kbd>K</kbd></dt><dd>Search (<kbd>Cmd</kbd> <kbd>K</kbd> on a Mac)</dd></div>
     </dl>
   </div>
 </section>
@@ -120,17 +120,18 @@
   <div class="cols">
     <div>
       <ol>
-        <li>Download the setup file and open it. No administrator needed.</li>
+        <li>Windows: download the setup file and open it. No administrator needed.<br>Mac: download the disk image, open it, and drag Kinocta to Applications.</li>
         <li>Choose your server from the list, or type its address.</li>
         <li>Sign in with Quick Connect, or with your name and password.</li>
       </ol>
-      <p class="act"><a class="button" href="https://github.com/noorshikalgar/kinocta/releases/latest">Download for Windows</a></p>
+      <p class="act"><a class="button" href="https://github.com/noorshikalgar/kinocta/releases/latest">Download for Windows</a><a class="button" href="https://github.com/noorshikalgar/kinocta/releases/latest">Download for Mac</a></p>
     </div>
     <div>
       <h3>Before you install</h3>
       <ul>
-        <li>You need 64-bit Windows 10 or 11 and a Jellyfin server.</li>
+        <li>You need a Jellyfin server, and 64-bit Windows 10 or 11, or a Mac with Apple silicon and macOS 15 or newer.</li>
         <li>The setup file is not signed, so Windows may show a warning.</li>
+        <li>The Mac app is not signed by an Apple developer. Open it once, then choose Open Anyway in System Settings, Privacy &amp; Security.</li>
       </ul>
     </div>
   </div>

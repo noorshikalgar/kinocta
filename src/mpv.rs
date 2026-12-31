@@ -1,5 +1,5 @@
 //! The video engine: libmpv, loaded when the first film starts, drawing into
-//! a child window of ours. Windows only for now.
+//! a child window of ours, or on a Mac into a layer under the interface.
 
 use std::ffi::{c_char, c_double, c_int, c_void, CStr, CString};
 use std::path::PathBuf;
@@ -75,6 +75,8 @@ pub type Rect = (i32, i32, i32, i32);
 type Handle = *mut c_void;
 
 struct Calls {
+    #[cfg(target_os = "macos")]
+    library: &'static libloading::Library,
     create: unsafe extern "C" fn() -> Handle,
     initialize: unsafe extern "C" fn(Handle) -> c_int,
     set_option: unsafe extern "C" fn(Handle, *const c_char, *const c_char) -> c_int,
@@ -91,7 +93,10 @@ const FLAG: c_int = 3;
 const DOUBLE: c_int = 5;
 
 fn places() -> Vec<PathBuf> {
-    let name = "libmpv-2.dll";
+    let name = match cfg!(target_os = "macos") {
+        true => "libmpv.2.dylib",
+        false => "libmpv-2.dll",
+    };
     let mut l: Vec<PathBuf> = vec![];
     l.extend(std::env::var_os("KINOCTA_MPV").map(PathBuf::from));
     if let Some(d) = std::env::current_exe()
@@ -100,6 +105,9 @@ fn places() -> Vec<PathBuf> {
         .and_then(|e| e.parent())
     {
         l.push(d.join(name));
+        // Inside a Mac app the program and its libraries live apart.
+        #[cfg(target_os = "macos")]
+        l.push(d.join("../Frameworks").join(name));
     }
     if cfg!(debug_assertions) {
         l.push(
@@ -107,6 +115,8 @@ fn places() -> Vec<PathBuf> {
                 .join("vendor")
                 .join(name),
         );
+        #[cfg(target_os = "macos")]
+        l.push(PathBuf::from("/opt/homebrew/lib").join(name));
     }
     l.retain(|p| p.is_file());
     l
@@ -122,6 +132,8 @@ fn calls() -> Option<&'static Calls> {
             places().iter().find_map(|p| unsafe {
                 let lib = Box::leak(Box::new(libloading::Library::new(p).ok()?));
                 Some(Calls {
+                    #[cfg(target_os = "macos")]
+                    library: lib,
                     create: *lib.get(b"mpv_create\0").ok()?,
                     initialize: *lib.get(b"mpv_initialize\0").ok()?,
                     set_option: *lib.get(b"mpv_set_option_string\0").ok()?,
@@ -154,9 +166,25 @@ impl Mpv {
             return None;
         }
         let this = Self { c, h, pane };
+        #[cfg(not(target_os = "macos"))]
         for (k, v) in [
             ("wid", this.pane.id().to_string().as_str()),
             ("vo", "gpu-next,gpu"),
+        ] {
+            this.option(k, v);
+        }
+        #[cfg(target_os = "macos")]
+        for (k, v) in [
+            // It draws into our layer, in the colours the layer says it has.
+            ("vo", "libmpv"),
+            ("target-prim", "bt.709"),
+            ("target-trc", "srgb"),
+            // Our own `media` has them.
+            ("input-media-keys", "no"),
+        ] {
+            this.option(k, v);
+        }
+        for (k, v) in [
             ("hwdec", "auto-safe"),
             // HDR goes out as HDR only when Windows shows HDR. Always sending
             // it makes the colours pale on a normal desktop.
@@ -178,6 +206,10 @@ impl Mpv {
             this.option(k, v);
         }
         if unsafe { (c.initialize)(h) } < 0 {
+            return None;
+        }
+        #[cfg(target_os = "macos")]
+        if !this.pane.connect(c.library, h) {
             return None;
         }
         for (i, name) in WATCHED.iter().enumerate() {
@@ -452,6 +484,8 @@ impl Drop for Mpv {
         // Stopping can take a moment and needs our window to keep answering.
         let (h, destroy, pane) = (self.h as usize, self.c.destroy, self.pane.id());
         std::thread::spawn(move || {
+            #[cfg(target_os = "macos")]
+            pane::disconnect(pane);
             unsafe { destroy(h as Handle) };
             pane::close(pane);
         });
@@ -562,7 +596,11 @@ pub mod pane {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+#[path = "mpv/mac.rs"]
+pub mod pane;
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub mod pane {
     pub struct Pane;
 

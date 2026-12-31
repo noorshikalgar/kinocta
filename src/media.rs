@@ -2,10 +2,13 @@
 //! the player that was used last, also when its window is not in front.
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[cfg_attr(any(not(windows), test), allow(dead_code))]
+#[cfg_attr(any(not(any(windows, target_os = "macos")), test), allow(dead_code))]
 pub enum Key {
     Play,
     Pause,
+    /// One key for both, on a Mac.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Toggle,
     Next,
     Previous,
 }
@@ -120,8 +123,12 @@ mod system {
     }
 }
 
+#[cfg(all(target_os = "macos", not(test)))]
+#[path = "media/mac.rs"]
+mod system;
+
 /// Not written for this system yet.
-#[cfg(any(not(windows), test))]
+#[cfg(any(not(any(windows, target_os = "macos")), test))]
 mod system {
     use super::{Key, Now};
 

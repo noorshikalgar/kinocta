@@ -94,7 +94,7 @@ fn signs_in_with_name_and_password(cx: &mut TestAppContext) {
     app.type_address("wrong");
     assert!(app.sees().contains("Type your name"), "{}", app.sees());
     app.type_address("test");
-    app.cx.simulate_keystrokes("ctrl-a");
+    app.cx.simulate_keystrokes("secondary-a");
     app.type_address("wrong");
     assert!(app.sees().contains("password is wrong"), "{}", app.sees());
     app.type_address("open");
@@ -115,7 +115,7 @@ fn wrong_addresses_are_explained(cx: &mut TestAppContext) {
         "{}",
         app.sees()
     );
-    app.cx.simulate_keystrokes("ctrl-a");
+    app.cx.simulate_keystrokes("secondary-a");
     app.type_address(&fake.address());
     assert!(app.sees().contains("it is not Jellyfin"), "{}", app.sees());
     // The message goes as soon as the address is changed.
@@ -497,7 +497,7 @@ fn plays_in_order_and_comes_back(cx: &mut TestAppContext) {
 #[gpui::test]
 fn searches_while_typing(cx: &mut TestAppContext) {
     let (_fake, _dir, mut app) = signed_in(cx);
-    app.cx.simulate_keystrokes("ctrl-k");
+    app.cx.simulate_keystrokes("secondary-k");
     app.cx.simulate_input("film");
     assert_eq!(app.go(""), "found 1");
 }
@@ -581,7 +581,7 @@ fn a_refresh_says_when_it_did_not_work(cx: &mut TestAppContext) {
     assert_eq!(fresh(&app), (false, String::new()));
 
     // The search asks again too.
-    app.cx.simulate_keystrokes("ctrl-k");
+    app.cx.simulate_keystrokes("secondary-k");
     app.cx.simulate_input("film");
     assert_eq!(app.go(""), "found 1");
     assert_eq!(app.go("refresh"), "found 1");
@@ -623,7 +623,7 @@ fn the_debug_console_opens_with_its_key_and_tells_no_secrets(cx: &mut TestAppCon
     assert_eq!(app.go(""), "films 2");
 
     // It works while somebody types, and off means off.
-    app.cx.simulate_keystrokes("ctrl-k");
+    app.cx.simulate_keystrokes("secondary-k");
     assert_ne!(console(&mut app), "closed");
     switch(&mut app, false);
     app.cx

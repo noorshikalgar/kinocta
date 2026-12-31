@@ -14,6 +14,7 @@ use gpui_kit::*;
 use crate::api::{Error, Result};
 use crate::console;
 use crate::debug::{self, Check, Got};
+use crate::desk;
 use crate::details::{self, Facts};
 use crate::lang;
 use crate::library::{
@@ -310,6 +311,7 @@ impl Drop for Player {
         debug::say("Player", "Closed");
         debug::set_playing(None);
         pane::pointer(true);
+        desk::lights(self.home.0, true);
     }
 }
 
@@ -771,6 +773,7 @@ impl Player {
             match key {
                 media::Key::Play => self.set("pause", "no"),
                 media::Key::Pause => self.set("pause", "yes"),
+                media::Key::Toggle => self.toggle_pause(),
                 media::Key::Next => self.play_next(cx),
                 media::Key::Previous => self.play_previous(cx),
             }
@@ -813,6 +816,7 @@ impl Player {
         self.engine = None;
         self.forget_sheets(cx);
         pane::pointer(true);
+        desk::lights(self.home.0, true);
         cx.emit(Closed(std::mem::take(&mut self.seen), full));
     }
 
@@ -997,6 +1001,7 @@ impl Player {
         self.bars.go(bars, QUICK);
         self.next_card.go(card, QUICK);
         pane::pointer(bars > 0.);
+        desk::lights(self.home.0, bars > 0.);
         self.uncover();
         if changed {
             cx.notify();
@@ -1517,7 +1522,7 @@ impl Player {
             .size_full()
             .child(
                 canvas(
-                    move |b, w, _| stage.arrange(b, w.scale_factor()),
+                    move |b, w, _| stage.arrange(b, desk::scale(w)),
                     |_, _, _, _| {},
                 )
                 .absolute()

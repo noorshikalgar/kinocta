@@ -8,6 +8,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use super::{corner, Player, State};
+use crate::desk;
 use crate::library::Shape;
 use crate::mpv::pane;
 use crate::settings::{self, Escape};
@@ -61,6 +62,7 @@ impl Player {
         self.on_seek = false;
         self.peek_at(None, cx);
         pane::pointer(true);
+        desk::lights(self.home.0, true);
         // The controls they stood above are gone.
         self.line = 100;
         self.set("sub-pos", "100");
@@ -167,7 +169,7 @@ impl Player {
     pub(super) fn screen(&self, cx: &mut Context<Self>) -> Div {
         let stage = self.stage.clone();
         let place = canvas(
-            move |b, w, _| stage.arrange(b, w.scale_factor()),
+            move |b, w, _| stage.arrange(b, desk::scale(w)),
             |_, _, _, _| {},
         );
         let c = self.curtain.now();

@@ -1277,10 +1277,13 @@ impl Browse {
     fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let m = &e.keystroke.modifiers;
         match e.keystroke.key.as_str() {
-            "k" | "f" if m.control => {
+            "k" | "f" if m.secondary(cx) => {
                 self.query.update(cx, |q, cx| q.focus(window, cx));
             }
             "left" if m.alt => self.go_back(cx),
+            // The way back and the refresh of every Mac program.
+            "[" if m.platform => self.go_back(cx),
+            "r" if m.platform => self.refresh(cx),
             "escape" => {
                 if !crate::console::shut(cx) && !self.shut_cast(cx) {
                     self.focus.focus(window, cx);

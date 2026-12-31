@@ -38,6 +38,7 @@ pub(super) fn open(player: Entity<Player>, window: &mut Window, cx: &mut App) {
         titlebar: None,
         // It takes its place first.
         show: false,
+        window_background: crate::BACKGROUND,
         focus: false,
         is_resizable: false,
         is_minimizable: false,
@@ -143,7 +144,7 @@ impl Corner {
             focus,
             _watch: watch,
         };
-        let k = window.scale_factor();
+        let k = desk::scale(window);
         // Where it was the last time, or beside the big window.
         let near = match kept.at {
             Some((x, y)) => Spot {
@@ -193,7 +194,7 @@ impl Corner {
 
     /// Goes softly to the size it should have now.
     fn reshape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let k = window.scale_factor();
+        let k = desk::scale(window);
         let from = self.flight.map_or(self.spot, |f| f.to);
         let room = desk::room(&from, k);
         let (w, h) = self.size(&room.area, k);
@@ -265,7 +266,7 @@ impl Corner {
 
     /// Once for every picture on the screen, as long as something moves.
     fn step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let k = window.scale_factor();
+        let k = desk::scale(window);
         if let Some(mut hold) = self.hold.take() {
             let (hand, down) = desk::hand();
             hold.trail.add(Instant::now(), hand);
@@ -339,7 +340,7 @@ impl Corner {
             Grab::Move => hold.trail.speed(),
             Grab::Size(..) => (0., 0.),
         };
-        let room = desk::room(&self.spot, window.scale_factor());
+        let room = desk::room(&self.spot, desk::scale(window));
         let (to, side) = desk::land(self.spot, v, &room);
         self.away = side;
         self.fly(v, to, window, cx);
@@ -347,7 +348,7 @@ impl Corner {
 
     fn come_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(side) = self.away.take() {
-            let room = desk::room(&self.spot, window.scale_factor());
+            let room = desk::room(&self.spot, desk::scale(window));
             let to = desk::return_from(side, self.spot, &room);
             self.fly((0., 0.), to, window, cx);
         }

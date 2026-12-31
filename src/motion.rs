@@ -12,7 +12,7 @@ pub const PAGE: Duration = Duration::from_millis(280);
 /// Something travels: a row of cards.
 pub const TRAVEL: Duration = Duration::from_millis(380);
 
-/// Whether this person asked Windows for less movement.
+/// Whether this person asked the system for less movement.
 pub fn calm() -> bool {
     #[cfg(windows)]
     {
@@ -25,7 +25,12 @@ pub fn calm() -> bool {
             on == 0
         })
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        static CALM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *CALM.get_or_init(crate::desk::calm)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     false
 }
 

@@ -3,7 +3,7 @@
     python tools/demo/art.py <folder>
 
 Everything here is made up and drawn by this file: no studio's artwork, no
-real people. Needs Edge and Pillow.
+real people. Needs Edge (or Chrome on a Mac) and Pillow.
 """
 import math, pathlib, random, subprocess, sys, tempfile
 
@@ -246,7 +246,8 @@ def main(out):
         if x + w > 5200: x, y, row = 0, y + row, 0
         if y + h > 4400: sheets.append([]); x = y = row = 0
         sheets[-1].append((name, x, y, w, h, art)); x += w; row = max(row, h)
-    edge = next(p for p in (r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", r"C:\Program Files\Microsoft\Edge\Application\msedge.exe") if pathlib.Path(p).exists())
+    edge = next(p for p in (r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+                             "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome") if pathlib.Path(p).exists())
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as t:
         for i, s in enumerate(sheets):
             t = pathlib.Path(t); page, png = t / f"{i}.html", t / f"{i}.png"
