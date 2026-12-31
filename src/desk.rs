@@ -220,6 +220,25 @@ impl Trail {
     }
 }
 
+/// For trying it without taking somebody's mouse: a file with "x y down".
+#[cfg(all(debug_assertions, any(windows, target_os = "macos")))]
+fn pretended() -> Option<((f32, f32), bool)> {
+    use std::sync::{LazyLock, Mutex};
+    static FILE: LazyLock<Option<String>> = LazyLock::new(|| std::env::var("KINOCTA_HAND").ok());
+    static LAST: Mutex<((f32, f32), bool)> = Mutex::new(((0., 0.), false));
+    let words = std::fs::read_to_string(FILE.as_ref()?).unwrap_or_default();
+    let n: Vec<f32> = words
+        .split(' ')
+        .filter_map(|w| w.trim().parse().ok())
+        .collect();
+    let mut last = LAST.lock().unwrap();
+    // While the file is being written it can be empty.
+    if let [x, y, down] = n[..] {
+        *last = ((x, y), down != 0.);
+    }
+    Some(*last)
+}
+
 #[cfg(windows)]
 mod system {
     use windows_sys::Win32::Foundation::{POINT, RECT};
@@ -233,7 +252,7 @@ mod system {
     /// Where the mouse is, and whether its main button is down.
     pub fn hand() -> ((f32, f32), bool) {
         #[cfg(debug_assertions)]
-        if let Some(h) = pretended() {
+        if let Some(h) = super::pretended() {
             return h;
         }
         let mut p = POINT { x: 0, y: 0 };
@@ -248,25 +267,15 @@ mod system {
         ((p.x as f32, p.y as f32), down)
     }
 
-    /// For trying it without taking somebody's mouse: a file with "x y down".
-    #[cfg(debug_assertions)]
-    fn pretended() -> Option<((f32, f32), bool)> {
-        use std::sync::{LazyLock, Mutex};
-        static FILE: LazyLock<Option<String>> =
-            LazyLock::new(|| std::env::var("KINOCTA_HAND").ok());
-        static LAST: Mutex<((f32, f32), bool)> = Mutex::new(((0., 0.), false));
-        let words = std::fs::read_to_string(FILE.as_ref()?).unwrap_or_default();
-        let n: Vec<f32> = words
-            .split(' ')
-            .filter_map(|w| w.trim().parse().ok())
-            .collect();
-        let mut last = LAST.lock().unwrap();
-        // While the file is being written it can be empty.
-        if let [x, y, down] = n[..] {
-            *last = ((x, y), down != 0.);
-        }
-        Some(*last)
+    /// Screen pixels for one of ours.
+    pub fn scale(window: &gpui_kit::Window) -> f32 {
+        window.scale_factor()
     }
+
+    /// Nothing to do: these are for a Mac.
+    pub fn ground(_: isize) {}
+
+    pub fn lights(_: isize, _: bool) {}
 
     fn spot(r: RECT) -> Spot {
         Spot {
@@ -351,9 +360,21 @@ mod system {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+#[path = "desk/mac.rs"]
+mod system;
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod system {
     use super::{Room, Spot};
+
+    pub fn scale(window: &gpui_kit::Window) -> f32 {
+        window.scale_factor()
+    }
+
+    pub fn ground(_: isize) {}
+
+    pub fn lights(_: isize, _: bool) {}
 
     pub fn hand() -> ((f32, f32), bool) {
         ((0., 0.), false)

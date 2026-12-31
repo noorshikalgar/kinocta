@@ -37,6 +37,64 @@ pub const APP_NAME: &str = "Kinocta";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const HOME: &str = "https://github.com/noorshikalgar/kinocta";
 
+/// On a Mac the interface is see-through where it draws nothing, for the video
+/// under it. Windows gets the same from our copy of its drawing code.
+pub const BACKGROUND: WindowBackgroundAppearance = match cfg!(target_os = "macos") {
+    true => WindowBackgroundAppearance::Transparent,
+    false => WindowBackgroundAppearance::Opaque,
+};
+
+#[cfg(target_os = "macos")]
+mod menu {
+    use gpui_kit::*;
+
+    actions!(
+        kinocta,
+        [Quit, Hide, HideOthers, CloseWindow, Minimize, FullScreen]
+    );
+
+    /// The menu bar, with the keys every Mac program has.
+    pub fn make(cx: &mut App) {
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &Hide, cx| cx.hide());
+        cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+        cx.on_action(|_: &CloseWindow, cx| front(cx, |w| w.remove_window()));
+        cx.on_action(|_: &Minimize, cx| front(cx, |w| w.minimize_window()));
+        cx.on_action(|_: &FullScreen, cx| front(cx, |w| w.toggle_fullscreen()));
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("cmd-h", Hide, None),
+            KeyBinding::new("alt-cmd-h", HideOthers, None),
+            KeyBinding::new("cmd-w", CloseWindow, None),
+            KeyBinding::new("cmd-m", Minimize, None),
+            KeyBinding::new("ctrl-cmd-f", FullScreen, None),
+        ]);
+        let name = crate::APP_NAME;
+        cx.set_menus([
+            Menu::new(name).items([
+                MenuItem::action(format!("Hide {name}"), Hide),
+                MenuItem::action("Hide Others", HideOthers),
+                MenuItem::separator(),
+                MenuItem::action(format!("Quit {name}"), Quit),
+            ]),
+            Menu::new("Window").items([
+                MenuItem::action("Close", CloseWindow),
+                MenuItem::action("Minimise", Minimize),
+                MenuItem::action("Full Screen", FullScreen),
+            ]),
+        ]);
+    }
+
+    fn front(cx: &mut App, f: impl FnOnce(&mut Window) + 'static) {
+        // The window is still busy with the key that asked for this.
+        cx.defer(move |cx| {
+            if let Some(w) = cx.active_window() {
+                let _ = w.update(cx, |_, w, _| f(w));
+            }
+        });
+    }
+}
+
 fn main() {
     // The uninstaller asks for this when the person wants nothing left.
     if std::env::args().any(|a| a == "--forget-sign-in") {
@@ -97,6 +155,8 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             theme::apply(cx);
+            #[cfg(target_os = "macos")]
+            menu::make(cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::centered(size(px(1280.), px(800.)), cx)),
                 window_min_size: Some(size(px(760.), px(560.))),
@@ -104,9 +164,11 @@ fn main() {
                     title: Some(APP_NAME.into()),
                     ..gpui_kit::component::TitleBar::title_bar_options()
                 }),
+                window_background: BACKGROUND,
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
+                desk::ground(mpv::pane::of(window));
                 cx.new(|cx| shell::Shell::new(session::Store::open(), ask, window, cx))
             })
             .expect("could not open the window");

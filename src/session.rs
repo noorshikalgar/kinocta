@@ -416,6 +416,7 @@ mod tests {
         let s = Settings {
             quality: 2,
             subtitle_size: 130,
+            subtitles_low: false,
             ..Settings::default()
         };
         store.keep_settings(&s).unwrap();
@@ -427,6 +428,7 @@ mod tests {
         std::fs::write(store.settings_path(), odd).unwrap();
         let s = store.settings().sound();
         assert_eq!((s.quality, s.subtitle_size, s.play_next), (0, 200, true));
+        assert!(s.subtitles_low, "new, so the file does not have it");
         assert_eq!(s.languages.audio, ["jpn", "eng"]);
 
         store.device_id();

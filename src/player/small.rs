@@ -8,6 +8,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use super::{corner, Player, State};
+use crate::desk;
 use crate::library::Shape;
 use crate::mpv::pane;
 use crate::settings::{self, Escape};
@@ -30,6 +31,9 @@ pub(super) enum Place {
 pub struct Moved;
 
 impl EventEmitter<Moved> for Player {}
+
+/// The buttons and the words of the small window, from the lower edge.
+const CONTROLS_HIGH: f32 = 62.;
 
 impl Player {
     pub fn full(&self) -> bool {
@@ -61,6 +65,7 @@ impl Player {
         self.on_seek = false;
         self.peek_at(None, cx);
         pane::pointer(true);
+        desk::lights(self.home.0, true);
         // The controls they stood above are gone.
         self.line = 100;
         self.set("sub-pos", "100");
@@ -88,6 +93,7 @@ impl Player {
             });
         }
         self.leave_corner(cx);
+        self.peek = None;
         self.stage.now.set(None);
         self.place = Place::Full;
         self.wake();
@@ -135,8 +141,10 @@ impl Player {
     }
 
     /// The subtitles make room for the controls of the small window.
-    pub(super) fn lift(&mut self, up: bool) {
-        let line = if up { 66 } else { 100 };
+    /// `tall`: the picture, if they are there. They are as high in a big
+    /// window as in a small one, so there it is a smaller part.
+    pub(super) fn lift(&mut self, tall: Option<f32>) {
+        let line = above_controls(tall);
         if self.line != line {
             self.line = line;
             self.set("sub-pos", &line.to_string());
@@ -156,6 +164,11 @@ impl Player {
             State::Failed(what, _) => more = what.to_string(),
             State::Opening => more += "Opening",
             State::Playing if self.waiting => more += "Loading more of the film",
+            // The mouse is on the line: where a click goes.
+            State::Playing if self.peek.is_some() => {
+                let at = self.peek.unwrap_or(0.) as f64 * self.length;
+                more += &format!("{} of {}", ui::clock(at), ui::clock(self.length));
+            }
             State::Playing => {
                 more += &format!("{} left", ui::clock(self.length - self.position));
             }
@@ -167,7 +180,7 @@ impl Player {
     pub(super) fn screen(&self, cx: &mut Context<Self>) -> Div {
         let stage = self.stage.clone();
         let place = canvas(
-            move |b, w, _| stage.arrange(b, w.scale_factor()),
+            move |b, w, _| stage.arrange(b, desk::scale(w)),
             |_, _, _, _| {},
         );
         let c = self.curtain.now();
@@ -375,5 +388,29 @@ impl Player {
                             .child(buttons),
                     ),
             )
+    }
+}
+
+/// The place for the subtitles, in hundredths of the picture from above.
+fn above_controls(tall: Option<f32>) -> i32 {
+    match tall {
+        Some(t) => (100. - 100. * CONTROLS_HIGH / t.max(1.))
+            .round()
+            .clamp(40., 100.) as i32,
+        None => 100,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::above_controls;
+
+    #[test]
+    fn subtitles_stay_just_above_the_controls() {
+        assert_eq!(above_controls(None), 100);
+        for tall in [135., 180., 260., 400.] {
+            let gap = tall * (100 - above_controls(Some(tall))) as f32 / 100.;
+            assert!((gap - 62.).abs() < 3., "{gap} of {tall}");
+        }
     }
 }

@@ -7,13 +7,17 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex, Disableable, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
+use episodes::Episodes;
+
 use crate::api::{Error, Result};
 use crate::console;
 use crate::debug::{self, Check, Got};
+use crate::desk;
 use crate::details::{self, Facts};
 use crate::lang;
 use crate::library::{
@@ -28,6 +32,7 @@ use crate::theme::{self, size as ts};
 use crate::ui;
 
 mod corner;
+mod episodes;
 mod small;
 
 pub use corner::NARROW;
@@ -163,6 +168,10 @@ pub struct Player {
     start: f64,
     engine: Option<Mpv>,
     keys: Option<media::Keys>,
+    /// The server has answered for this film, and how it failed.
+    answer: Option<Option<Error>>,
+    /// The debug console has that answer.
+    told: bool,
     /// Parts of this file that were skipped by themselves. Once is enough:
     /// somebody who goes back wants to see it.
     skipped: Vec<Skip>,
@@ -209,6 +218,8 @@ pub struct Player {
     slept: bool,
     minutes: Option<u64>,
     subtitle_size: i32,
+    /// What the engine was told about their place.
+    low: Option<bool>,
     /// A choice the server has not heard of yet, and for what it is.
     unkept: Option<(String, Choice)>,
     keeping: Task<()>,
@@ -252,7 +263,7 @@ pub struct Player {
     shape: Option<f32>,
     /// The second the small player shows.
     second: i64,
-    list: UniformListScrollHandle,
+    episodes: Episodes,
     choices: ScrollHandle,
     focus: FocusHandle,
     opening: Task<()>,
@@ -310,6 +321,7 @@ impl Drop for Player {
         debug::say("Player", "Closed");
         debug::set_playing(None);
         pane::pointer(true);
+        desk::lights(self.home.0, true);
     }
 }
 
@@ -342,16 +354,12 @@ impl Player {
         let mut watch = vec![
             cx.observe(&pictures, |_, _, cx| cx.notify()),
             cx.subscribe(&seek, |this, _, e: &SliderEvent, cx| {
-                let (part, how) = match e {
-                    SliderEvent::Change(v) => (v.start(), "absolute-percent+keyframes"),
-                    SliderEvent::Release(v) => (v.start(), "absolute-percent+exact"),
+                let (part, held) = match e {
+                    SliderEvent::Change(v) => (v.start(), true),
+                    SliderEvent::Release(v) => (v.start(), false),
                 };
-                this.dragged = Some(Instant::now());
-                this.position = this.length * part as f64;
-                let held = matches!(e, SliderEvent::Change(_)) || this.on_seek;
-                this.peek_at(held.then_some(part), cx);
-                this.run(&["seek", &format!("{:.4}", part * 100.), how]);
-                cx.notify();
+                this.peek_at((held || this.on_seek).then_some(part), cx);
+                this.seek_to(part, held, cx);
             }),
             cx.subscribe(&volume, |this, _, e: &SliderEvent, _| {
                 if let SliderEvent::Change(v) = e {
@@ -383,6 +391,8 @@ impl Player {
         let mut this = Self {
             engine: Mpv::new(window),
             keys: media::Keys::new(window),
+            answer: None,
+            told: false,
             library,
             pictures,
             queue,
@@ -420,6 +430,7 @@ impl Player {
             slept: false,
             minutes: None,
             subtitle_size: settings::get(cx).subtitle_size,
+            low: None,
             unkept: None,
             keeping: Task::ready(()),
             facts: vec![],
@@ -456,7 +467,7 @@ impl Player {
             home: (pane::of(window), window.window_handle()),
             shape: None,
             second: 0,
-            list: UniformListScrollHandle::new(),
+            episodes: Episodes::default(),
             choices: ScrollHandle::new(),
             focus,
             opening: Task::ready(()),
@@ -490,6 +501,9 @@ impl Player {
     pub fn set_queue(&mut self, queue: Arc<Vec<Item>>, cx: &mut Context<Self>) {
         if let Some(at) = queue.iter().position(|e| e.id == self.item().id) {
             (self.queue, self.at) = (queue, at);
+            if self.panel == Some(Panel::Episodes) {
+                self.find_episode();
+            }
             cx.notify();
         }
     }
@@ -508,6 +522,11 @@ impl Player {
         self.start = start;
         self.position = start;
         self.length = self.item().seconds();
+        (self.answer, self.told) = (None, false);
+        // The next episode can be in the next season.
+        if self.panel == Some(Panel::Episodes) && self.episodes.open != Some(self.item().season) {
+            self.find_episode();
+        }
         self.marks = Ok(vec![]);
         self.chapters.clear();
         self.skippable = None;
@@ -523,8 +542,11 @@ impl Player {
         if self.engine.is_none() {
             self.state = State::Failed(
                 "Video cannot be played on this computer yet".into(),
-                "The video library (libmpv-2.dll) is missing. Put it beside the app and try again."
-                    .into(),
+                match cfg!(target_os = "macos") {
+                    true => "The video library is missing from the app. Download Kinocta again.",
+                    false => "The video library (libmpv-2.dll) is missing. Put it beside the app and try again.",
+                }
+                .into(),
             );
             return;
         }
@@ -614,7 +636,8 @@ impl Player {
             }
             _ => {}
         }
-        self.write_down(failed);
+        self.answer = Some(failed);
+        self.write_down();
         cx.notify();
     }
 
@@ -627,10 +650,17 @@ impl Player {
     }
 
     /// For the debug console: what the server has for this, and what not.
-    fn write_down(&self, failed: Option<Error>) {
+    /// Somebody can switch it on in the middle of the film, so it is asked
+    /// again and again.
+    fn write_down(&mut self) {
         if !debug::on() {
+            self.told = false;
             return;
         }
+        let Some(failed) = self.answer.filter(|_| !self.told) else {
+            return;
+        };
+        self.told = true;
         let mut l = vec![];
         let mut add = |what: &'static str, got: Got, words: String| {
             let line = format!("{what}: {words}");
@@ -771,6 +801,7 @@ impl Player {
             match key {
                 media::Key::Play => self.set("pause", "no"),
                 media::Key::Pause => self.set("pause", "yes"),
+                media::Key::Toggle => self.toggle_pause(),
                 media::Key::Next => self.play_next(cx),
                 media::Key::Previous => self.play_previous(cx),
             }
@@ -813,12 +844,23 @@ impl Player {
         self.engine = None;
         self.forget_sheets(cx);
         pane::pointer(true);
+        desk::lights(self.home.0, true);
         cx.emit(Closed(std::mem::take(&mut self.seen), full));
     }
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.media(cx);
+        self.write_down();
         let settings = settings::get(cx);
+        if self.engine.is_some() && self.low != Some(settings.subtitles_low) {
+            self.low = Some(settings.subtitles_low);
+            // "strip": without the places, colours and drawings of the file.
+            let how = match settings.subtitles_low {
+                true => "strip",
+                false => "scale",
+            };
+            self.set("sub-ass-override", how);
+        }
         let events = self.engine.as_ref().map_or(vec![], Mpv::events);
         // With nothing on the picture there is nothing to draw again.
         let quiet = |e: &Event| matches!(e, Event::Number("time-pos", _));
@@ -997,6 +1039,7 @@ impl Player {
         self.bars.go(bars, QUICK);
         self.next_card.go(card, QUICK);
         pane::pointer(bars > 0.);
+        desk::lights(self.home.0, bars > 0.);
         self.uncover();
         if changed {
             cx.notify();
@@ -1035,6 +1078,19 @@ impl Player {
     }
 
     /// The mouse is over this part of the film on the seek bar, or it left.
+    /// To a part of the film. While the hand still holds it the nearest whole
+    /// picture is enough: that is fast.
+    fn seek_to(&mut self, part: f32, held: bool, cx: &mut Context<Self>) {
+        let how = match held {
+            true => "absolute-percent+keyframes",
+            false => "absolute-percent+exact",
+        };
+        self.dragged = Some(Instant::now());
+        self.position = self.length * part as f64;
+        self.run(&["seek", &format!("{:.4}", part * 100.), how]);
+        cx.notify();
+    }
+
     fn peek_at(&mut self, part: Option<f32>, cx: &mut Context<Self>) {
         if self.peek != part {
             self.peek = part;
@@ -1350,7 +1406,7 @@ impl Player {
         self.pop.go(1., QUICK);
         self.wake();
         match panel {
-            Panel::Episodes => self.list.scroll_to_item(self.at, ScrollStrategy::Center),
+            Panel::Episodes => self.find_episode(),
             Panel::Audio | Panel::Subtitles => self.tracks = self.read_tracks(),
             Panel::Quality | Panel::Pace => {}
             Panel::Info => {
@@ -1436,6 +1492,24 @@ impl Player {
         self.position >= credits.unwrap_or(self.length - NEARLY)
     }
 
+    /// As if the server had said no: tests have no video engine to ask with.
+    #[cfg(test)]
+    pub fn refused(&mut self, cx: &mut Context<Self>) {
+        self.opened(Err(Error::Gone), Ok(vec![]), cx);
+    }
+
+    /// As if a film of this length were playing.
+    #[cfg(test)]
+    pub fn pretend(&mut self, length: f64, cx: &mut Context<Self>) {
+        (self.state, self.length, self.position) = (State::Playing, length, 0.);
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn is_told(&self) -> bool {
+        self.told
+    }
+
     /// The page in words, for the journey tests.
     #[cfg(test)]
     pub fn describe(&self) -> String {
@@ -1517,7 +1591,7 @@ impl Player {
             .size_full()
             .child(
                 canvas(
-                    move |b, w, _| stage.arrange(b, w.scale_factor()),
+                    move |b, w, _| stage.arrange(b, desk::scale(w)),
                     |_, _, _, _| {},
                 )
                 .absolute()
@@ -1588,6 +1662,7 @@ impl Player {
                             .on_click(cx.listener(|this, _, w, cx| {
                                 if this.engine.is_none() {
                                     this.engine = Mpv::new(w);
+                                    this.low = None;
                                 }
                                 let at = this.position;
                                 this.open(at, cx);
@@ -2000,7 +2075,9 @@ impl Player {
                     ),
             );
         Some(match self.drawn {
-            Panel::Episodes => card.h(px(room.clamp(160., 560.))).child(self.episodes(cx)),
+            Panel::Episodes => card
+                .h(px(room.clamp(160., 560.)))
+                .child(self.episode_list(cx)),
             Panel::Audio => card.child(self.choices(true, cx)),
             Panel::Subtitles => card
                 .child(self.choices(false, cx))
@@ -2011,80 +2088,6 @@ impl Player {
             Panel::Pace => card.child(self.pace(cx)),
             Panel::Info => card.child(self.info(cx)),
         })
-    }
-
-    fn episodes(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let list = uniform_list(
-            "queue",
-            self.queue.len(),
-            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                range
-                    .map(|i| {
-                        let e = this.queue[i].clone();
-                        let on = i == this.at;
-                        let still = ui::art(&this.pictures, e.picture(Shape::Still), cx);
-                        h_flex()
-                            .id(i)
-                            .w(px(384.))
-                            .h(px(76.))
-                            .mx_2()
-                            .px_2()
-                            .gap_3()
-                            .rounded(px(8.))
-                            .cursor_pointer()
-                            .when(on, |d| d.bg(theme::glass()))
-                            .hover(|s| s.bg(theme::glass_hover()))
-                            .child(
-                                still
-                                    .w(px(107.))
-                                    .h(px(60.))
-                                    .rounded(px(8.))
-                                    .flex_shrink_0()
-                                    .when_some(e.progress(), |d, p| d.child(ui::progress(p))),
-                            )
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(e.name.clone()),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .text_size(px(ts::SMALL))
-                                            .text_color(theme::text_2())
-                                            .child(e.code())
-                                            .when(on, |d| {
-                                                d.child(ui::icon("play").size(px(14.))).child("Now")
-                                            })
-                                            .when(!on && e.user_data.played, |d| {
-                                                d.child(ui::icon("check").size(px(14.)))
-                                                    .child("Watched")
-                                            }),
-                                    ),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if i != this.at {
-                                    this.go(i, cx);
-                                }
-                            }))
-                    })
-                    .collect()
-            }),
-        )
-        .track_scroll(&self.list)
-        .size_full();
-        div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .pb_2()
-            .child(list)
-            .vertical_scrollbar(&self.list)
     }
 
     fn qualities(&self, cx: &mut Context<Self>) -> Div {
@@ -2301,6 +2304,23 @@ impl Player {
                 (0, 1),
                 cx,
             ))
+            .child(
+                h_flex()
+                    .h(px(44.))
+                    .pl_4()
+                    .pr_4()
+                    .child(div().flex_1().child("Always at the bottom"))
+                    .child(
+                        Switch::new("low")
+                            .checked(settings::get(cx).subtitles_low)
+                            .cursor_pointer()
+                            .accessibility_label("Always at the bottom")
+                            .on_change(cx.listener(|_, on: &bool, _, cx| {
+                                settings::change(cx, |s| s.subtitles_low = *on);
+                                cx.notify();
+                            })),
+                    ),
+            )
             .child(
                 div()
                     .px_4()

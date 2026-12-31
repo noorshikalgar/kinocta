@@ -1121,6 +1121,11 @@ impl Browse {
     }
 
     #[cfg(test)]
+    pub fn test_player(&self) -> Entity<Player> {
+        self.player.as_ref().expect("a player").0.clone()
+    }
+
+    #[cfg(test)]
     pub fn test_library(&self) -> Library {
         self.library.clone()
     }
@@ -1277,10 +1282,13 @@ impl Browse {
     fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let m = &e.keystroke.modifiers;
         match e.keystroke.key.as_str() {
-            "k" | "f" if m.control => {
+            "k" | "f" if m.secondary(cx) => {
                 self.query.update(cx, |q, cx| q.focus(window, cx));
             }
             "left" if m.alt => self.go_back(cx),
+            // The way back and the refresh of every Mac program.
+            "[" if m.platform => self.go_back(cx),
+            "r" if m.platform => self.refresh(cx),
             "escape" => {
                 if !crate::console::shut(cx) && !self.shut_cast(cx) {
                     self.focus.focus(window, cx);
@@ -3384,6 +3392,14 @@ impl Browse {
                 size.into_any_element(),
             ))
             .child(sample)
+            .child(switch(
+                "subtitles-low",
+                "Always at the bottom",
+                "Some files put lines in the middle or at the top, in their own colours. Off: as the file wants.",
+                now.subtitles_low,
+                |s, on| s.subtitles_low = on,
+                cx,
+            ))
             .child(part("Account"))
             .child(line(
                 s.user.name.clone().into(),

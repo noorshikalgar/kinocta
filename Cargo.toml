@@ -2,7 +2,7 @@
 name = "kinocta"
 version = "0.4.0"
 edition = "2021"
-description = "A fast Jellyfin app for Windows"
+description = "A fast Jellyfin app for Windows and Mac"
 license = "GPL-3.0-only"
 publish = false
 
@@ -27,6 +27,16 @@ uuid = { version = "1", features = ["v4"] }
 # The keyboard's play, next and previous keys. The version gpui has already.
 windows = { version = "0.62", features = ["Foundation", "Media", "Win32_Foundation", "Win32_System_WinRT"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The video's layer, the windows and the media keys. The versions gpui has.
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-foundation = "0.3"
+objc2-media-player = "0.3"
+objc2-quartz-core = "0.3"
 
 [target.'cfg(windows)'.build-dependencies]
 # Icon and version inside the exe.

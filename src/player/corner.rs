@@ -11,6 +11,7 @@ use gpui_kit::*;
 use super::small::Place;
 use super::{Moved, Player, State};
 use crate::desk::{self, Flight, Side, Spot, Trail, TAB};
+use crate::motion::{Motion, QUICK};
 use crate::mpv::pane;
 use crate::settings;
 use crate::theme::{self, size as ts};
@@ -26,6 +27,8 @@ const PILL: (f32, f32) = (380., 64.);
 const STILL: f32 = 4.;
 /// The part of each corner that changes the size.
 const GRIP: f32 = 14.;
+/// The line under the mouse stands this far from the sides, clear of the grips.
+const ASIDE: f32 = 16.;
 
 pub(super) fn open(player: Entity<Player>, window: &mut Window, cx: &mut App) {
     if !matches!(player.read(cx).place, Place::Corner(None)) {
@@ -38,6 +41,7 @@ pub(super) fn open(player: Entity<Player>, window: &mut Window, cx: &mut App) {
         titlebar: None,
         // It takes its place first.
         show: false,
+        window_background: crate::BACKGROUND,
         focus: false,
         is_resizable: false,
         is_minimizable: false,
@@ -81,6 +85,12 @@ pub(super) struct Corner {
     player: WeakEntity<Player>,
     window: isize,
     over: bool,
+    /// The mouse is on the line that shows how far the film is.
+    on_line: bool,
+    /// The hand holds its dot, at this part of the film.
+    seeking: Option<f32>,
+    /// The line: 0 at the edge, 1 up and with its dot.
+    rise: Motion,
     /// How wide the picture is, in our pixels. Kept while it is a bar.
     wide: f32,
     pill: bool,
@@ -132,6 +142,9 @@ impl Corner {
             player,
             window: id,
             over: false,
+            on_line: false,
+            seeking: None,
+            rise: Motion::at(0.),
             wide: kept.wide,
             pill: kept.pill,
             away: None,
@@ -143,7 +156,7 @@ impl Corner {
             focus,
             _watch: watch,
         };
-        let k = window.scale_factor();
+        let k = desk::scale(window);
         // Where it was the last time, or beside the big window.
         let near = match kept.at {
             Some((x, y)) => Spot {
@@ -193,7 +206,7 @@ impl Corner {
 
     /// Goes softly to the size it should have now.
     fn reshape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let k = window.scale_factor();
+        let k = desk::scale(window);
         let from = self.flight.map_or(self.spot, |f| f.to);
         let room = desk::room(&from, k);
         let (w, h) = self.size(&room.area, k);
@@ -265,7 +278,7 @@ impl Corner {
 
     /// Once for every picture on the screen, as long as something moves.
     fn step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let k = window.scale_factor();
+        let k = desk::scale(window);
         if let Some(mut hold) = self.hold.take() {
             let (hand, down) = desk::hand();
             hold.trail.add(Instant::now(), hand);
@@ -339,7 +352,7 @@ impl Corner {
             Grab::Move => hold.trail.speed(),
             Grab::Size(..) => (0., 0.),
         };
-        let room = desk::room(&self.spot, window.scale_factor());
+        let room = desk::room(&self.spot, desk::scale(window));
         let (to, side) = desk::land(self.spot, v, &room);
         self.away = side;
         self.fly(v, to, window, cx);
@@ -347,7 +360,7 @@ impl Corner {
 
     fn come_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(side) = self.away.take() {
-            let room = desk::room(&self.spot, window.scale_factor());
+            let room = desk::room(&self.spot, desk::scale(window));
             let to = desk::return_from(side, self.spot, &room);
             self.fly((0., 0.), to, window, cx);
         }
@@ -382,17 +395,154 @@ impl Corner {
 
     /// The hand can be faster than the window it holds.
     fn shows_buttons(&self) -> bool {
-        self.over || self.hold.is_some()
+        self.over || self.hold.is_some() || self.seeking.is_some()
     }
 
-    fn picture(&self, p: &Entity<Player>, cx: &mut Context<Self>) -> Div {
+    fn part_at(&self, x: Pixels, window: &Window) -> f32 {
+        let aside = ASIDE * self.rise.now();
+        let wide = f32::from(window.viewport_size().width) - 2. * aside;
+        ((f32::from(x) - aside) / wide.max(1.)).clamp(0., 1.)
+    }
+
+    /// The film goes along with the hand, and the words say the time.
+    fn seek(&mut self, part: f32, held: bool, cx: &mut Context<Self>) {
+        self.seeking = held.then_some(part);
+        let _ = self.player.update(cx, |p, cx| {
+            p.peek = Some(part);
+            p.seek_to(part, held, cx);
+        });
+        self.settle(cx);
+    }
+
+    /// Up while the mouse is on it or holds it, otherwise back to the edge.
+    fn settle(&mut self, cx: &mut Context<Self>) {
+        let up = self.on_line || self.seeking.is_some();
+        self.rise.go(if up { 1. } else { 0. }, QUICK);
+        if !up {
+            let _ = self.player.update(cx, |p, _| p.peek = None);
+        }
+        cx.notify();
+    }
+
+    /// How far the film is, along the lower edge. Under the mouse it comes up
+    /// a little and gets a dot to pull.
+    fn line(&self, p: &Entity<Player>, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = p.read(cx);
+        let part = self.seeking.unwrap_or(p.part_done());
+        let live = p.state == State::Playing && p.length > 0. && self.away.is_none();
+        let up = self.rise.now();
+        // The bar has less room under its buttons.
+        let (room, lift, dot) = match self.pill {
+            true => (12., 4., 10.),
+            false => (20., 9., 12.),
+        };
+        let (thick, dot) = (3. + up, dot * up);
+        let middle = lift * up + thick / 2.;
+        let track = div()
+            .absolute()
+            .left(px(ASIDE * up))
+            .right(px(ASIDE * up))
+            .bottom(px(middle - thick / 2.))
+            .h(px(thick))
+            .rounded(px(thick / 2. * up))
+            .bg(rgba(0xffffff00 | (0x4d as f32 * up) as u32))
+            .child(
+                div()
+                    .h_full()
+                    .w(relative(part))
+                    .rounded(px(thick / 2. * up))
+                    .bg(theme::accent()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(relative(part))
+                    .ml(px(-dot / 2.))
+                    .top(px((thick - dot) / 2.))
+                    .size(px(dot))
+                    .rounded_full()
+                    .bg(theme::accent()),
+            );
+        let corner = cx.entity().downgrade();
+        div()
+            .id("line")
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .h(px(room))
+            .child(track)
+            .when(live, |d| {
+                d.cursor_pointer()
+                    .on_hover(cx.listener(|this, on: &bool, _, cx| {
+                        this.on_line = *on;
+                        this.settle(cx);
+                    }))
+                    .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, w, cx| {
+                        if this.seeking.is_none() && this.hold.is_none() {
+                            let part = this.part_at(e.position.x, w);
+                            let _ = this.player.update(cx, |p, cx| {
+                                p.peek = Some(part);
+                                cx.notify();
+                            });
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, e: &MouseDownEvent, w, cx| {
+                            // The window stays where it is.
+                            cx.stop_propagation();
+                            let part = this.part_at(e.position.x, w);
+                            this.seek(part, true, cx);
+                        }),
+                    )
+            })
+            // The hand may leave the line, and the window, while it pulls.
+            .when(self.seeking.is_some(), |d| {
+                d.child(
+                    canvas(
+                        |_, _, _| {},
+                        move |_, _, window, _| {
+                            let c = corner.clone();
+                            window.on_mouse_event(move |e: &MouseMoveEvent, phase, w, cx| {
+                                if phase == DispatchPhase::Capture {
+                                    let held = e.pressed_button == Some(MouseButton::Left);
+                                    let _ = c.update(cx, |c, cx| c.pull(e.position.x, held, w, cx));
+                                }
+                            });
+                            window.on_mouse_event(move |e: &MouseUpEvent, phase, w, cx| {
+                                if phase == DispatchPhase::Capture && e.button == MouseButton::Left
+                                {
+                                    let _ = corner
+                                        .update(cx, |c, cx| c.pull(e.position.x, false, w, cx));
+                                }
+                            });
+                        },
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+            })
+    }
+
+    fn pull(&mut self, x: Pixels, held: bool, window: &Window, cx: &mut Context<Self>) {
+        if self.seeking.is_some() {
+            let part = self.part_at(x, window);
+            self.seek(part, held, cx);
+        }
+    }
+
+    fn picture(&self, p: &Entity<Player>, window: &Window, cx: &mut Context<Self>) -> Div {
+        let tall = f32::from(window.viewport_size().height);
         let shape = self.shape_button(cx);
         let over = self.shows_buttons();
+        let line = self.line(p, cx);
+        let up = self.rise.now();
         p.update(cx, |p, cx| {
             let (name, more) = p.words(false);
             // Something to see and to click as long as nothing moves.
             let over = over || p.paused || p.state != State::Playing;
-            p.lift(over);
+            p.lift(over.then_some(tall));
             let top = h_flex()
                 .absolute()
                 .top_0()
@@ -418,7 +568,8 @@ impl Corner {
                 .left_0()
                 .right_0()
                 .pt_3()
-                .pb_2()
+                // The words make room for the line.
+                .pb(px(8. + 12. * up))
                 .items_center()
                 .bg(super::shade(0., 0xe6))
                 .child(held(p.small_buttons(cx)))
@@ -437,15 +588,16 @@ impl Corner {
                 .size_full()
                 .child(p.screen(cx).absolute().size_full())
                 .when(over, |d| d.child(top).child(bottom))
-                .child(done(p.part_done()))
+                .child(line)
         })
     }
 
     fn bar(&self, p: &Entity<Player>, cx: &mut Context<Self>) -> Div {
         let shape = self.shape_button(cx);
         let wide = (PILL.1 * self.shape).clamp(48., 120.);
+        let line = self.line(p, cx);
         p.update(cx, |p, cx| {
-            p.lift(false);
+            p.lift(None);
             let (name, more) = p.words(true);
             h_flex()
                 .absolute()
@@ -486,7 +638,7 @@ impl Corner {
                                 .child(p.close_button(cx)),
                         ),
                 )
-                .child(done(p.part_done()))
+                .child(line)
         })
     }
 
@@ -548,26 +700,15 @@ fn held(buttons: Div) -> Div {
     buttons.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 
-/// How far the film is, along the lower edge.
-fn done(part: f32) -> Div {
-    div()
-        .absolute()
-        .bottom_0()
-        .left_0()
-        .h(px(3.))
-        .w(relative(part))
-        .bg(theme::accent())
-}
-
 impl Render for Corner {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let film = self.player.upgrade().map(|p| {
-            if p.read(cx).curtain.moving() {
+            if p.read(cx).curtain.moving() || self.rise.moving() {
                 window.request_animation_frame();
             }
             match self.pill {
                 true => self.bar(&p, cx),
-                false => self.picture(&p, cx),
+                false => self.picture(&p, window, cx),
             }
         });
         let grips = match self.pill || self.away.is_some() {
@@ -611,7 +752,7 @@ impl Render for Corner {
 #[cfg(test)]
 mod tests {
     use gpui_kit::component::Root;
-    use gpui_kit::{point, px, Entity, Modifiers, TestAppContext, VisualTestContext};
+    use gpui_kit::{point, px, Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext};
 
     use super::{Corner, Grab};
     use crate::journeys::{signed_in, App};
@@ -647,6 +788,47 @@ mod tests {
         );
         cx.simulate_click(minus, none);
         assert!(corner.read_with(&cx, |c, _| c.pill && c.hold.is_none()));
+    }
+
+    #[gpui::test]
+    fn the_line_comes_up_and_seeks(cx: &mut TestAppContext) {
+        let (_fake, _dir, mut app) = signed_in(cx);
+        let (mut cx, corner) = small_window(&mut app);
+        let player = corner.read_with(&cx, |c, _| c.player.upgrade().unwrap());
+        player.update(&mut cx, |p, cx| p.pretend(1000., cx));
+        for pill in [false, true] {
+            corner.update(&mut cx, |c, cx| {
+                c.pill = pill;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let none = Modifiers::default();
+            let size = cx.update(|w, _| w.viewport_size());
+            let at = |part: f32, up: f32| point(size.width * part, size.height - px(up));
+            let rise = |cx: &VisualTestContext| corner.read_with(cx, |c, _| c.rise.to());
+            let second = |cx: &VisualTestContext| player.read_with(cx, |p, _| p.position);
+
+            cx.simulate_mouse_move(at(0.5, 70.), None, none);
+            assert_eq!(rise(&cx), 0.);
+            cx.simulate_mouse_move(at(0.5, 6.), None, none);
+            assert_eq!(rise(&cx), 1.);
+            cx.simulate_mouse_down(at(0.5, 6.), MouseButton::Left, none);
+            assert!((second(&cx) - 500.).abs() < 1., "{}", second(&cx));
+            // Off the line, then out of the window.
+            for (part, up) in [(0.6, 40.), (0.7, 400.), (1.5, 400.), (0.75, 40.)] {
+                cx.simulate_mouse_move(at(part, up), MouseButton::Left, none);
+                corner.read_with(&cx, |c, _| {
+                    assert!(c.shows_buttons() && c.hold.is_none());
+                    assert_eq!(c.rise.to(), 1.);
+                });
+            }
+            assert!((740. ..790.).contains(&second(&cx)), "{}", second(&cx));
+            cx.simulate_mouse_up(at(0.75, 40.), MouseButton::Left, none);
+            assert!(corner.read_with(&cx, |c, _| c.seeking.is_none()));
+            cx.simulate_mouse_move(at(0.5, 50.), None, none);
+            assert_eq!(rise(&cx), 0.);
+            assert!(player.read_with(&cx, |p, _| p.peek.is_none()));
+        }
     }
 
     #[gpui::test]
