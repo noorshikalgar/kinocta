@@ -83,6 +83,7 @@ kbd { font: 600 .9375rem/1 "Segoe UI", system-ui, sans-serif; display: inline-bl
 .need ul li::before { content: ""; position: absolute; left: 0; top: .62em; width: 17px; height: 6px; background: var(--ink); --m: url(img/stroke.svg); }
 .amber .button { background: var(--ink); color: var(--paper); }
 .amber .button:hover { background: #000; color: var(--paper); }
+.amber a:not(.button):hover { color: var(--ink); text-decoration-thickness: 2px; }
 .paper :focus-visible, .amber :focus-visible { outline-color: var(--ink); }
 
 footer { padding-block: clamp(80px, 9vw, 120px) 48px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 40px; color: var(--soft); font-size: .9375rem; }

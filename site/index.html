@@ -27,7 +27,7 @@
   <h1>A <span class="under">fast</span> Jellyfin app for Windows and Mac.</h1>
   <div class="say">
     <p>Browse and play films and shows from your Jellyfin server in a native app. Original quality, with no browser.</p>
-    <p class="act"><a class="button" href="https://github.com/noorshikalgar/kinocta/releases/latest">Download for Windows</a><a class="button" href="https://github.com/noorshikalgar/kinocta/releases/latest">Download for Mac</a><span>Free and open source</span></p>
+    <p class="act"><a class="button" data-get href="https://github.com/noorshikalgar/kinocta/releases/latest">Download Kinocta</a><span data-others>For Windows and Mac. Linux is coming.</span></p>
   </div>
   <div class="stage">
     <img class="shot" src="img/home.webp" width="1440" height="900" alt="The Home page of Kinocta: a film to resume at the top, then rows for Continue and Next episodes.">
@@ -124,7 +124,7 @@
         <li>Choose your server from the list, or type its address.</li>
         <li>Sign in with Quick Connect, or with your name and password.</li>
       </ol>
-      <p class="act"><a class="button" href="https://github.com/noorshikalgar/kinocta/releases/latest">Download for Windows</a><a class="button" href="https://github.com/noorshikalgar/kinocta/releases/latest">Download for Mac</a></p>
+      <p class="act"><a class="button" data-get href="https://github.com/noorshikalgar/kinocta/releases/latest">Download Kinocta</a><span data-others>For Windows and Mac. Linux is coming.</span></p>
     </div>
     <div>
       <h3>Before you install</h3>
@@ -143,5 +143,20 @@
   <p>The films and shows in the pictures are invented.</p>
   <p>Kinocta is not made by or connected to the Jellyfin project. <a href="https://github.com/noorshikalgar/kinocta/blob/main/LICENSE">GPL-3.0 licence</a></p>
 </footer>
+<script>
+// One big button, for the system of this computer. The others are links beside it.
+(() => {
+  const url = "https://github.com/noorshikalgar/kinocta/releases/latest";
+  const ready = ["Windows", "Mac"], coming = ["Linux"];
+  const says = navigator.userAgentData?.platform || navigator.userAgent;
+  // An iPad says it is a Mac, and Android says it is Linux.
+  const phone = /iPhone|iPad|Android|Mobile/i.test(navigator.userAgent) || (/Mac/.test(says) && navigator.maxTouchPoints > 1);
+  const mine = phone ? null : /Win/i.test(says) ? "Windows" : /Mac/i.test(says) ? "Mac" : /Linux|X11/i.test(says) ? "Linux" : null;
+  if (!ready.includes(mine)) return;
+  for (const a of document.querySelectorAll("[data-get]")) a.textContent = `Download for ${mine}`;
+  const links = ready.filter(o => o !== mine).map(o => `<a href="${url}">${o}</a>`).join(", ");
+  for (const p of document.querySelectorAll("[data-others]")) p.innerHTML = `Also for ${links}. ${coming.join(", ")} is coming.`;
+})();
+</script>
 </body>
 </html>
