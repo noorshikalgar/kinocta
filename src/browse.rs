@@ -1121,6 +1121,11 @@ impl Browse {
     }
 
     #[cfg(test)]
+    pub fn test_player(&self) -> Entity<Player> {
+        self.player.as_ref().expect("a player").0.clone()
+    }
+
+    #[cfg(test)]
     pub fn test_library(&self) -> Library {
         self.library.clone()
     }

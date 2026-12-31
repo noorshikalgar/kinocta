@@ -164,6 +164,10 @@ pub struct Player {
     start: f64,
     engine: Option<Mpv>,
     keys: Option<media::Keys>,
+    /// The server has answered for this film, and how it failed.
+    answer: Option<Option<Error>>,
+    /// The debug console has that answer.
+    told: bool,
     /// Parts of this file that were skipped by themselves. Once is enough:
     /// somebody who goes back wants to see it.
     skipped: Vec<Skip>,
@@ -385,6 +389,8 @@ impl Player {
         let mut this = Self {
             engine: Mpv::new(window),
             keys: media::Keys::new(window),
+            answer: None,
+            told: false,
             library,
             pictures,
             queue,
@@ -510,6 +516,7 @@ impl Player {
         self.start = start;
         self.position = start;
         self.length = self.item().seconds();
+        (self.answer, self.told) = (None, false);
         self.marks = Ok(vec![]);
         self.chapters.clear();
         self.skippable = None;
@@ -525,8 +532,11 @@ impl Player {
         if self.engine.is_none() {
             self.state = State::Failed(
                 "Video cannot be played on this computer yet".into(),
-                "The video library (libmpv-2.dll) is missing. Put it beside the app and try again."
-                    .into(),
+                match cfg!(target_os = "macos") {
+                    true => "The video library is missing from the app. Download Kinocta again.",
+                    false => "The video library (libmpv-2.dll) is missing. Put it beside the app and try again.",
+                }
+                .into(),
             );
             return;
         }
@@ -616,7 +626,8 @@ impl Player {
             }
             _ => {}
         }
-        self.write_down(failed);
+        self.answer = Some(failed);
+        self.write_down();
         cx.notify();
     }
 
@@ -629,10 +640,17 @@ impl Player {
     }
 
     /// For the debug console: what the server has for this, and what not.
-    fn write_down(&self, failed: Option<Error>) {
+    /// Somebody can switch it on in the middle of the film, so it is asked
+    /// again and again.
+    fn write_down(&mut self) {
         if !debug::on() {
+            self.told = false;
             return;
         }
+        let Some(failed) = self.answer.filter(|_| !self.told) else {
+            return;
+        };
+        self.told = true;
         let mut l = vec![];
         let mut add = |what: &'static str, got: Got, words: String| {
             let line = format!("{what}: {words}");
@@ -822,6 +840,7 @@ impl Player {
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.media(cx);
+        self.write_down();
         let settings = settings::get(cx);
         let events = self.engine.as_ref().map_or(vec![], Mpv::events);
         // With nothing on the picture there is nothing to draw again.
@@ -1439,6 +1458,17 @@ impl Player {
         }
         let credits = self.marks_of("Outro").next().map(Mark::start);
         self.position >= credits.unwrap_or(self.length - NEARLY)
+    }
+
+    /// As if the server had said no: tests have no video engine to ask with.
+    #[cfg(test)]
+    pub fn refused(&mut self, cx: &mut Context<Self>) {
+        self.opened(Err(Error::Gone), Ok(vec![]), cx);
+    }
+
+    #[cfg(test)]
+    pub fn is_told(&self) -> bool {
+        self.told
     }
 
     /// The page in words, for the journey tests.

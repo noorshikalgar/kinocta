@@ -633,4 +633,24 @@ fn the_debug_console_opens_with_its_key_and_tells_no_secrets(cx: &mut TestAppCon
     let now = app.shell.read_with(&app.cx, |s, cx| s.console(cx));
     assert_eq!(now, "closed");
     assert!(crate::debug::lines().is_empty());
+
+    // Switched on in the middle of a film, it still learns about the film.
+    fake.set(|s| s.broken = false);
+    app.go("shows");
+    app.go("refresh");
+    app.go("first show");
+    app.go("play");
+    let browse = app.shell.read_with(&app.cx, |s, _| s.browse());
+    let player = browse.read_with(&app.cx, |b, _| b.test_player());
+    player.update(&mut app.cx, |p, cx| p.refused(cx));
+    app.go("");
+    assert!(!player.read_with(&app.cx, |p, _| p.is_told()));
+    for _ in 0..2 {
+        switch(&mut app, true);
+        app.go("");
+        assert!(player.read_with(&app.cx, |p, _| p.is_told()));
+        switch(&mut app, false);
+        app.go("");
+        assert!(!player.read_with(&app.cx, |p, _| p.is_told()));
+    }
 }
