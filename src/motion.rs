@@ -14,6 +14,10 @@ pub const TRAVEL: Duration = Duration::from_millis(380);
 
 /// Whether this person asked the system for less movement.
 pub fn calm() -> bool {
+    // The tests are about the movement, on every computer.
+    if cfg!(test) {
+        return false;
+    }
     #[cfg(windows)]
     {
         static CALM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
